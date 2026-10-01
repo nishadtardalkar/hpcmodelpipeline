@@ -1,16 +1,19 @@
 # HPC Encrypted Model Pipeline
 
-Encrypted image-edit inference: browser encrypts jobs; login node stores ciphertext; GPU worker decrypts, runs the selected model, encrypts results.
+Encrypted GPU inference: browser encrypts jobs; login node stores ciphertext; GPU worker decrypts, runs the selected model, encrypts results.
 
 ## Architecture
 
 ```
 models/
-  base.py            # ModelBackend interface
-  registry.py        # register backends, list_models()
-  qwen.py            # Qwen image-edit
-  flux_uncensored.py # FLUX.1-dev + Flux-Uncensored-V2 LoRA
-  florence2_flux.py  # Florence-2-Flux-Large (image → text)
+  base.py              # ModelBackend interface
+  registry.py          # register backends, list_models()
+  qwen_edit_2511.py    # official Qwen Image Edit 2511
+  flux2_dev.py         # FLUX.2 Dev
+  trellis2_4b.py       # TRELLIS.2 4B image-to-3D
+  hunyuan3d_paint.py   # Hunyuan3D Paint PBR
+  ace_step.py          # ACE-Step 1.5 text-to-music
+  stable_audio.py      # Stable Audio Open 1.0
 
 inference.py           # GPU worker CLI (--model, --session-key, …)
 login_node_server.py   # blind gateway + /api/models
@@ -26,21 +29,27 @@ templates/index.html   # model picker + encrypt in browser
 
 ## Models
 
-| ID | Name | Output | Images | Default path |
-|----|------|--------|--------|--------------|
-| `qwen` | Qwen Image Edit | Image | Required (1–2) | `./models/qwen` |
-| `flux_uncensored` | Flux Uncensored V2 | Image | Required (1) | `./models/flux_uncensored` |
-| `florence2_flux` | Florence-2 Flux Large | Text | Required (1) | `./models/florence2_flux` |
+| ID | Name | Images | Default path |
+|----|------|--------|--------------|
+| `qwen_edit_2511` | Qwen Image Edit 2511 | Required (1–2) | `./models/qwen_edit_2511` |
+| `flux2_dev` | FLUX.2 Dev | Optional (0–2) | `./models/flux2_dev` |
+| `trellis2_4b` | TRELLIS.2 4B | Required (1) | `./models/trellis2_4b` |
+| `hunyuan3d_paintpbr` | Hunyuan3D Paint PBR | Required + mesh | `./models/hunyuan3d_paintpbr` |
+| `ace_step_15` | ACE-Step 1.5 | None | `./models/ace_step_15` |
+| `stable_audio_open` | Stable Audio Open 1.0 | None | `./models/stable_audio_open` |
 
 Weights:
 
 - [Qwen/Qwen-Image-Edit-2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511)
-- [whrw/Flux-Uncensored-V2](https://huggingface.co/whrw/Flux-Uncensored-V2) LoRA on [black-forest-labs/FLUX.1-dev](https://huggingface.co/black-forest-labs/FLUX.1-dev)
-- [gokaygokay/Florence-2-Flux-Large](https://huggingface.co/gokaygokay/Florence-2-Flux-Large) (caption / describe image → text; remote code revision pinned)
+- [black-forest-labs/FLUX.2-dev](https://huggingface.co/black-forest-labs/FLUX.2-dev)
+- [microsoft/TRELLIS.2-4B](https://huggingface.co/microsoft/TRELLIS.2-4B)
+- [tencent/Hunyuan3D-2.1](https://huggingface.co/tencent/Hunyuan3D-2.1) (`hunyuan3d-paintpbr-v2-1`)
+- [ACE-Step/Ace-Step1.5](https://huggingface.co/ACE-Step/Ace-Step1.5)
+- [stabilityai/stable-audio-open-1.0](https://huggingface.co/stabilityai/stable-audio-open-1.0)
 
-Florence-2 uses `trust_remote_code=True`; the backend patches vendor files for transformers 4.50+ automatically after download.
+Official models download the full HF snapshot into `./models/<model_id>`.
 
-Flux download saves `base/` (FLUX.1-dev) and `lora/` (`lora.safetensors`) under the model directory. Accept the FLUX.1-dev license on Hugging Face before downloading.
+Qwen Image Edit 2511 defaults to **40 steps** and **true CFG = 4**. FLUX.2 Dev defaults to **28 steps** and **guidance = 4**.
 
 Paths are `<models-base>/<model_id>` (default base: `./models`). Override with `--models-base`, `--model-path`, or `--download-path`.
 
@@ -66,33 +75,25 @@ Open `http://localhost:8080`, paste session key, choose a model, submit a job.
 
 ### 2) Download weights (internet node, no CUDA)
 
-**Qwen:**
+**Qwen Image Edit 2511:**
 
 ```bash
-python inference.py --download-only --model qwen
-# saves to ./models/qwen
+python inference.py --download-only --model qwen_edit_2511
+# saves to ./models/qwen_edit_2511
 ```
 
-**Flux Uncensored V2** (large base model + LoRA):
+**FLUX.2 Dev:**
 
 ```bash
-python inference.py --download-only --model flux_uncensored
-# saves to ./models/flux_uncensored/base and .../lora
-```
-
-**Florence-2 Flux Large** (image captioning, ~0.8B):
-
-```bash
-python inference.py --download-only --model florence2_flux
-# saves to ./models/florence2_flux
+python inference.py --download-only --model flux2_dev
+# saves to ./models/flux2_dev
 ```
 
 Custom base directory:
 
 ```bash
-python inference.py --download-only --model flux_uncensored \
+python inference.py --download-only --model qwen_edit_2511 \
   --models-base /path/to/weights
-# saves to /path/to/weights/flux_uncensored
 ```
 
 ### 3) GPU worker
@@ -100,18 +101,12 @@ python inference.py --download-only --model flux_uncensored \
 Start one worker per model (same session key, matching `--model` in UI):
 
 ```bash
-python inference.py --model qwen --session-key "<key>" --pipeline-root ./jobs/
+python inference.py --model qwen_edit_2511 --session-key "<key>" --pipeline-root ./jobs/
 ```
 
 ```bash
-python inference.py --model flux_uncensored --session-key "<key>" --pipeline-root ./jobs/
+python inference.py --model flux2_dev --session-key "<key>" --pipeline-root ./jobs/
 ```
-
-```bash
-python inference.py --model florence2_flux --session-key "<key>" --pipeline-root ./jobs/
-```
-
-Florence-2 returns encrypted **text** (description/caption) instead of a PNG; the UI shows it in the status panel when the job completes.
 
 ## Adding a model
 
