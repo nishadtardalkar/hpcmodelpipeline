@@ -192,6 +192,8 @@ Login node does **not** validate ciphertext or payload fields.
 
 ### `GET /api/result/<job_id>`
 
+Variant `0` (also the only file when `variants` is 1).
+
 **Success `200`:**
 
 - Body: raw `HPCOUT01` envelope bytes
@@ -205,6 +207,10 @@ Login node does **not** validate ciphertext or payload fields.
 ```
 
 Only request after status is `done`.
+
+### `GET /api/result/<job_id>/<variant>`
+
+Same envelope as above for variant index `0 .. variants-1`. Index `0` is identical to `GET /api/result/<job_id>`.
 
 ---
 
@@ -225,8 +231,8 @@ Only request after status is `done`.
 | `model` | string | **yes** | Must equal a registered id **and** the worker's `--model` |
 | `prompt` | string | usually yes | Optional only for `mesh_texture` |
 | `negative_prompt` | string | no | Empty → backend-specific default |
-| `seed` | int | no | default `0` |
-| `num_inference_steps` | int | no | use model defaults |
+| `seed` | int | no | default `0`; first variant seed |
+| `variants` | int | no | default `1`; range `1–8`. Worker reruns with seeds `seed .. seed+variants-1` |
 | `guidance_scale` | float | no | |
 | `true_cfg_scale` | float | no | Qwen edit models |
 | `num_images_per_prompt` | int | no | default `1` |
@@ -290,11 +296,13 @@ Poll `GET /api/status/{job_id}` every ~2 seconds (UI default).
   "job_id": "...",
   "status": "done",
   "output_kind": "image|audio|model3d|text",
-  "output_mime": "image/png|audio/wav|model/gltf-binary|..."
+  "output_mime": "image/png|audio/wav|model/gltf-binary|...",
+  "variants": 4,
+  "seeds": [0, 1, 2, 3]
 }
 ```
 
-Then `GET /api/result/{job_id}` → decrypt → interpret by `output_kind` / `output_mime`.
+Then fetch each variant: `GET /api/result/{job_id}` for index 0, and `GET /api/result/{job_id}/{i}` for `i = 1 .. variants-1`. Decrypt each blob → interpret by `output_kind` / `output_mime`.
 
 | `output_kind` | Decrypted bytes |
 |---------------|-----------------|
@@ -467,10 +475,13 @@ Optional fields: `width`, `height` (default 1024, clamped 256–1536, multiples 
      GET BASE/api/status/{job_id}
      if status == "failed": raise with error
      if status == "done": break
-8. GET BASE/api/result/{job_id} → encrypted bytes
-9. raw = AES-GCM unpack with OUT_MAGIC
-10. Save raw using output_mime / output_kind
-    (e.g. .png, .wav, .glb)
+8. Read variants from status (default 1)
+9. For i in 0 .. variants-1:
+     GET BASE/api/result/{job_id}      if i == 0
+     GET BASE/api/result/{job_id}/{i}  otherwise
+     raw = AES-GCM unpack with OUT_MAGIC
+     Save raw using output_mime / output_kind
+     (e.g. .png, .wav, .glb)
 ```
 
 ### Minimal `requests` sketch
@@ -490,6 +501,7 @@ payload = {
     "prompt": "remove the background",
     "negative_prompt": "",
     "seed": 0,
+    "variants": 1,
     "num_inference_steps": 40,
     "guidance_scale": 1.0,
     "true_cfg_scale": 4.0,
@@ -514,9 +526,12 @@ while True:
         raise RuntimeError(st.get("error"))
     time.sleep(2)
 
-enc = requests.get(f"{BASE}/api/result/{job_id}", timeout=120).content
-png = unpack_output_png(KEY, enc)
-open("out.png", "wb").write(png)
+count = int(st.get("variants") or 1)
+for i in range(count):
+    path = f"{BASE}/api/result/{job_id}" if i == 0 else f"{BASE}/api/result/{job_id}/{i}"
+    enc = requests.get(path, timeout=120).content
+    png = unpack_output_png(KEY, enc)
+    open(f"out_{i}.png", "wb").write(png)
 ```
 
 Dependencies for that sketch: `requests`, `cryptography` (and `job_crypto.py` + its `Pillow` import if you import the module as-is; the standalone crypto snippet in §3 avoids Pillow).

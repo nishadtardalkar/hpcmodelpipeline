@@ -109,6 +109,34 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+MAX_VARIANTS = 8
+
+
+def variant_count(payload: dict[str, Any]) -> int:
+    raw = payload.get("variants", 1)
+    try:
+        count = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("variants must be an integer") from exc
+    if count < 1 or count > MAX_VARIANTS:
+        raise ValueError(f"variants must be between 1 and {MAX_VARIANTS}")
+    return count
+
+
+def serialize_output(out: Any) -> bytes:
+    if isinstance(out, bytes):
+        return out
+    if isinstance(out, str):
+        return out.encode("utf-8")
+    buf = io.BytesIO()
+    out.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def variant_output_name(index: int) -> str:
+    return "output.enc" if index == 0 else f"output_{index}.enc"
+
+
 def write_status(
     job_id: str,
     status: str,
@@ -116,6 +144,7 @@ def write_status(
     error: str | None = None,
     output_kind: str | None = None,
     output_mime: str | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     job_dir = ARTIFACTS / job_id
     _private_dir(job_dir)
@@ -127,6 +156,8 @@ def write_status(
         body["output_kind"] = output_kind
     if output_mime:
         body["output_mime"] = output_mime
+    if extra:
+        body.update(extra)
     status_path.write_text(json.dumps(body, indent=2), encoding="utf-8")
     status_path.chmod(0o600)
 
@@ -155,29 +186,27 @@ def process_job(
                 f"Job model {job_model!r} does not match worker --model {expected_model!r}"
             )
 
-        out = backend.infer(pipeline, payload)
-
-        if isinstance(out, bytes):
-            output_bytes = out
-        elif isinstance(out, str):
-            output_bytes = out.encode("utf-8")
-        else:
-            buf = io.BytesIO()
-            out.save(buf, format="PNG")
-            output_bytes = buf.getvalue()
-        output_enc = pack_output_png(session_key, output_bytes)
+        count = variant_count(payload)
+        base_seed = int(payload.get("seed", 0))
+        seeds = [base_seed + i for i in range(count)]
 
         job_dir = ARTIFACTS / job_id
         _private_dir(job_dir)
-        output_path = job_dir / "output.enc"
-        output_path.write_bytes(output_enc)
-        output_path.chmod(0o600)
+        for index, seed in enumerate(seeds):
+            variant_payload = dict(payload)
+            variant_payload["seed"] = seed
+            output_bytes = serialize_output(backend.infer(pipeline, variant_payload))
+            output_enc = pack_output_png(session_key, output_bytes)
+            output_path = job_dir / variant_output_name(index)
+            output_path.write_bytes(output_enc)
+            output_path.chmod(0o600)
 
         write_status(
             job_id,
             "done",
             output_kind=backend.output_kind,
             output_mime=getattr(backend, "output_mime", None),
+            extra={"variants": count, "seeds": seeds},
         )
         shutil.move(str(processing_path), str(JOBS_DONE / processing_path.name))
         print(f"completed {job_id}")

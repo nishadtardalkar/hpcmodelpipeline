@@ -65,6 +65,13 @@ class Hunyuan3DPaintBackend(ModelBackend):
 
         ref_image = images[0].convert("RGB")
         texture_size = int(payload.get("texture_size", 4096))
+        seed = int(payload.get("seed", 0))
+
+        import torch
+
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
 
         with io.BytesIO(mesh_bytes) as mesh_buf:
             result = pipeline(

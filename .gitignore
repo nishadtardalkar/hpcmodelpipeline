@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 .env
+
+# Downloaded model weights: inference.py writes ./models/<model_id>/
+# Pixel-art backends also create ./models/_sdxl_pixel_shared/
+models/*/

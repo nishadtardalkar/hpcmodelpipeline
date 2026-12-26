@@ -59,7 +59,7 @@ class Trellis24BBackend(ModelBackend):
         image = images[0].convert("RGB")
         resolution = int(payload.get("resolution", 1024))
 
-        run_kwargs: dict[str, Any] = {}
+        run_kwargs: dict[str, Any] = {"seed": int(payload.get("seed", 0))}
         if resolution in (512, 1024, 1536):
             run_kwargs["resolution"] = resolution
         meshes = pipeline.run(image, **run_kwargs)

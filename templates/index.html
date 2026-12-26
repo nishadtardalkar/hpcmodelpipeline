@@ -51,6 +51,24 @@
         margin-top: 1rem;
         display: none;
       }
+      #variantGrid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 0.75rem;
+        margin-top: 1rem;
+      }
+      #variantGrid figure {
+        margin: 0;
+      }
+      #variantGrid img,
+      #variantGrid audio {
+        width: 100%;
+      }
+      #variantGrid figcaption {
+        font-size: 0.85rem;
+        color: #444;
+        margin-top: 0.25rem;
+      }
       #audioPreview {
         width: 100%;
         margin-top: 1rem;
@@ -144,6 +162,10 @@
           <input id="seed" name="seed" type="number" value="0" />
         </div>
         <div>
+          <label for="variants">Variants</label>
+          <input id="variants" name="variants" type="number" value="1" min="1" max="8" step="1" />
+        </div>
+        <div>
           <label for="num_inference_steps">Inference steps</label>
           <input id="num_inference_steps" name="num_inference_steps" type="number" value="4" />
         </div>
@@ -163,6 +185,7 @@
       <strong>Status</strong>
       <div id="status">Loading models…</div>
       <img id="preview" alt="Decrypted result preview" />
+      <div id="variantGrid"></div>
       <audio id="audioPreview" controls></audio>
       <a id="downloadLink" download="result.glb">Download 3D result</a>
     </div>
@@ -183,6 +206,7 @@
       const form = document.getElementById("jobForm");
       const statusEl = document.getElementById("status");
       const previewEl = document.getElementById("preview");
+      const variantGridEl = document.getElementById("variantGrid");
       const audioPreviewEl = document.getElementById("audioPreview");
       const downloadLinkEl = document.getElementById("downloadLink");
       const submitBtn = document.getElementById("submitBtn");
@@ -213,6 +237,106 @@
         previewEl.style.display = "none";
         audioPreviewEl.style.display = "none";
         downloadLinkEl.style.display = "none";
+        variantGridEl.innerHTML = "";
+      }
+
+      function resultUrl(jobId, index) {
+        return index === 0
+          ? `/api/result/${jobId}`
+          : `/api/result/${jobId}/${index}`;
+      }
+
+      function extensionForKind(kind, mime) {
+        if (kind === "audio") return "wav";
+        if (kind === "model3d") return "glb";
+        if (kind === "text") return "txt";
+        if ((mime || "").includes("jpeg")) return "jpg";
+        return "png";
+      }
+
+      async function fetchVariantBytes(sessionKeyBytes, jobId, index) {
+        const resultResp = await fetch(resultUrl(jobId, index));
+        if (!resultResp.ok) {
+          throw new Error(`Encrypted result missing for variant ${index}.`);
+        }
+        return decryptOutputBytes(sessionKeyBytes, await resultResp.blob());
+      }
+
+      function addDownloadLink(blob, filename, label) {
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = filename;
+        link.textContent = label;
+        link.style.display = "inline-block";
+        link.style.marginTop = "0.35rem";
+        return link;
+      }
+
+      async function showCompletedResults(sessionKeyBytes, body) {
+        hideResults();
+        const kind = body.output_kind || "image";
+        const mime = body.output_mime || "image/png";
+        const count = Math.max(1, Number(body.variants || 1));
+        const seeds = Array.isArray(body.seeds) ? body.seeds : [];
+        const ext = extensionForKind(kind, mime);
+
+        if (count === 1) {
+          const plain = await fetchVariantBytes(sessionKeyBytes, currentJobId, 0);
+          if (kind === "text") {
+            const text = new TextDecoder().decode(plain);
+            setStatus(`Job ${currentJobId} complete.\n\n${text}`);
+          } else if (kind === "audio") {
+            audioPreviewEl.src = URL.createObjectURL(
+              new Blob([plain], { type: mime || "audio/wav" })
+            );
+            audioPreviewEl.style.display = "block";
+            setStatus(`Job ${currentJobId} complete. Audio decrypted in your browser.`);
+          } else if (kind === "model3d") {
+            const blob = new Blob([plain], { type: mime || "model/gltf-binary" });
+            downloadLinkEl.href = URL.createObjectURL(blob);
+            downloadLinkEl.download = "result.glb";
+            downloadLinkEl.style.display = "inline-block";
+            downloadLinkEl.textContent = "Download 3D result (GLB)";
+            setStatus(`Job ${currentJobId} complete. 3D model ready to download.`);
+          } else {
+            previewEl.src = URL.createObjectURL(
+              new Blob([plain], { type: mime || "image/png" })
+            );
+            previewEl.style.display = "block";
+            setStatus(`Job ${currentJobId} complete. Result decrypted in your browser.`);
+          }
+          return;
+        }
+
+        for (let i = 0; i < count; i++) {
+          const plain = await fetchVariantBytes(sessionKeyBytes, currentJobId, i);
+          const seedLabel = seeds[i] != null ? `seed ${seeds[i]}` : `variant ${i + 1}`;
+          const blob = new Blob([plain], { type: mime });
+          const figure = document.createElement("figure");
+          const caption = document.createElement("figcaption");
+          caption.textContent = `Variant ${i + 1} · ${seedLabel}`;
+
+          if (kind === "audio") {
+            const audio = document.createElement("audio");
+            audio.controls = true;
+            audio.src = URL.createObjectURL(blob);
+            figure.appendChild(audio);
+          } else if (kind === "image") {
+            const img = document.createElement("img");
+            img.alt = `Variant ${i + 1}`;
+            img.src = URL.createObjectURL(blob);
+            figure.appendChild(img);
+          }
+
+          figure.appendChild(caption);
+          figure.appendChild(
+            addDownloadLink(blob, `result_v${i + 1}_seed${seeds[i] ?? i}.${ext}`, "Download")
+          );
+          variantGridEl.appendChild(figure);
+        }
+        setStatus(
+          `Job ${currentJobId} complete. ${count} variants decrypted in your browser.`
+        );
       }
 
       function selectedModel() {
@@ -420,42 +544,10 @@
         if (body.status === "done") {
           clearInterval(pollTimer);
           pollTimer = null;
-          const resultResp = await fetch(`/api/result/${currentJobId}`);
-          if (!resultResp.ok) {
-            setStatus("Job done but encrypted result missing.");
-            return;
-          }
-          const plain = await decryptOutputBytes(
-            sessionKeyBytes,
-            await resultResp.blob()
-          );
-          hideResults();
-
-          const kind = body.output_kind || "image";
-          if (kind === "text") {
-            const text = new TextDecoder().decode(plain);
-            setStatus(`Job ${currentJobId} complete.\n\n${text}`);
-          } else if (kind === "audio") {
-            const mime = body.output_mime || "audio/wav";
-            audioPreviewEl.src = URL.createObjectURL(
-              new Blob([plain], { type: mime })
-            );
-            audioPreviewEl.style.display = "block";
-            setStatus(`Job ${currentJobId} complete. Audio decrypted in your browser.`);
-          } else if (kind === "model3d") {
-            const mime = body.output_mime || "model/gltf-binary";
-            const blob = new Blob([plain], { type: mime });
-            downloadLinkEl.href = URL.createObjectURL(blob);
-            downloadLinkEl.download = "result.glb";
-            downloadLinkEl.style.display = "inline-block";
-            downloadLinkEl.textContent = "Download 3D result (GLB)";
-            setStatus(`Job ${currentJobId} complete. 3D model ready to download.`);
-          } else {
-            previewEl.src = URL.createObjectURL(
-              new Blob([plain], { type: body.output_mime || "image/png" })
-            );
-            previewEl.style.display = "block";
-            setStatus(`Job ${currentJobId} complete. Result decrypted in your browser.`);
+          try {
+            await showCompletedResults(sessionKeyBytes, body);
+          } catch (err) {
+            setStatus(`Job done but result decrypt failed: ${err.message}`);
           }
         } else if (body.status === "failed") {
           clearInterval(pollTimer);
@@ -512,11 +604,18 @@
           });
         }
 
+        const variants = Number(document.getElementById("variants").value || 1);
+        if (!Number.isInteger(variants) || variants < 1 || variants > 8) {
+          setStatus("Variants must be an integer from 1 to 8.");
+          return;
+        }
+
         const payload = {
           model: spec.id,
           prompt: document.getElementById("prompt").value.trim(),
           negative_prompt: document.getElementById("negative_prompt").value,
           seed: Number(document.getElementById("seed").value || 0),
+          variants,
           num_inference_steps: Number(
             document.getElementById("num_inference_steps").value || 4
           ),

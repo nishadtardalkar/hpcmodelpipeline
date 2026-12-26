@@ -62,6 +62,9 @@ class AceStepBackend(ModelBackend):
     def infer(self, pipeline: Any, payload: dict[str, Any]) -> bytes:
         duration = float(payload.get("audio_duration_s", 60))
         seed = int(payload.get("seed", 0))
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
         generator = torch.Generator(device="cuda").manual_seed(seed)
         kwargs: dict[str, Any] = {
             "text_inputs": payload["prompt"],

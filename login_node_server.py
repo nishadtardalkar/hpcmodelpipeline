@@ -89,15 +89,25 @@ def status(job_id: str):
     return jsonify(json.loads(status_path.read_text(encoding="utf-8")))
 
 
+def _result_path(job_id: str, variant: int) -> Path:
+    if variant <= 0:
+        return ARTIFACTS / job_id / "output.enc"
+    return ARTIFACTS / job_id / f"output_{variant}.enc"
+
+
 @app.get("/api/result/<job_id>")
-def result(job_id: str):
-    output_path = ARTIFACTS / job_id / "output.enc"
+@app.get("/api/result/<job_id>/<int:variant>")
+def result(job_id: str, variant: int = 0):
+    if variant < 0:
+        return jsonify({"error": "Result not ready."}), 404
+    output_path = _result_path(job_id, variant)
     if not output_path.exists():
         return jsonify({"error": "Result not ready."}), 404
+    suffix = "output.enc" if variant == 0 else f"output_{variant}.enc"
     return Response(
         output_path.read_bytes(),
         mimetype="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{job_id}.output.enc"'},
+        headers={"Content-Disposition": f'attachment; filename="{job_id}.{suffix}"'},
     )
 
 

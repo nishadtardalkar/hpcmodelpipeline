@@ -27,7 +27,7 @@ templates/index.html   # model picker + encrypt in browser
 
 | Component | Role |
 |-----------|------|
-| **Browser** | Pick model, encrypt payload (includes `model` id) |
+| **Browser** | Pick model, encrypt payload (includes `model` id and `variants`) |
 | **Login node** | Store `.job.enc`, serve model list |
 | **GPU worker** | `--model` must match job; one backend loaded per process |
 
