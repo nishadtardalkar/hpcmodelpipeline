@@ -3,6 +3,7 @@ diffusers
 transformers
 accelerate
 safetensors
+peft
 pillow
 cryptography>=42.0
 huggingface_hub

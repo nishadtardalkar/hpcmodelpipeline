@@ -14,6 +14,10 @@ models/
   hunyuan3d_paint.py   # Hunyuan3D Paint PBR
   ace_step.py          # ACE-Step 1.5 text-to-music
   stable_audio.py      # Stable Audio Open 1.0
+  sdxl_common.py       # shared SDXL base + fp16 VAE for pixel models
+  pixel_party_xl.py    # Pixel Party XL (SDXL UNet)
+  pixel_art_xl.py      # Pixel Art XL (SDXL LoRA)
+  pixel_perfect_pony_sdxl.py  # Pixel Perfect Pony/SDXL LoRA
 
 inference.py           # GPU worker CLI (--model, --session-key, …)
 login_node_server.py   # blind gateway + /api/models
@@ -33,6 +37,9 @@ templates/index.html   # model picker + encrypt in browser
 |----|------|--------|--------------|
 | `qwen_edit_2511` | Qwen Image Edit 2511 | Required (1–2) | `./models/qwen_edit_2511` |
 | `flux2_dev` | FLUX.2 Dev | Optional (0–2) | `./models/flux2_dev` |
+| `pixel_party_xl` | Pixel Party XL | None | `./models/pixel_party_xl` |
+| `pixel_art_xl` | Pixel Art XL | None | `./models/pixel_art_xl` |
+| `pixel_perfect_pony_sdxl` | Pixel Perfect Pony SDXL | None | `./models/pixel_perfect_pony_sdxl` |
 | `trellis2_4b` | TRELLIS.2 4B | Required (1) | `./models/trellis2_4b` |
 | `hunyuan3d_paintpbr` | Hunyuan3D Paint PBR | Required + mesh | `./models/hunyuan3d_paintpbr` |
 | `ace_step_15` | ACE-Step 1.5 | None | `./models/ace_step_15` |
@@ -46,10 +53,15 @@ Weights:
 - [tencent/Hunyuan3D-2.1](https://huggingface.co/tencent/Hunyuan3D-2.1) (`hunyuan3d-paintpbr-v2-1`)
 - [ACE-Step/Ace-Step1.5](https://huggingface.co/ACE-Step/Ace-Step1.5)
 - [stabilityai/stable-audio-open-1.0](https://huggingface.co/stabilityai/stable-audio-open-1.0)
+- [pixelparty/pixel-party-xl](https://huggingface.co/pixelparty/pixel-party-xl)
+- [nerijs/pixel-art-xl](https://huggingface.co/nerijs/pixel-art-xl)
+- [Tech-Meld/pixel-perfect-pony-sdxl](https://huggingface.co/Tech-Meld/pixel-perfect-pony-sdxl)
 
 Official models download the full HF snapshot into `./models/<model_id>`.
 
-Qwen Image Edit 2511 defaults to **40 steps** and **true CFG = 4**. FLUX.2 Dev defaults to **28 steps** and **guidance = 4**.
+Pixel-art models also download shared SDXL runtime weights into `./models/_sdxl_pixel_shared` (`stabilityai/stable-diffusion-xl-base-1.0` fp16 + `madebyollin/sdxl-vae-fp16-fix`). Pixel Party XL is a UNet fine-tune; the other two are LoRAs. Generated 1024 canvases are downscaled 8× with nearest neighbor unless the job sets `pixel_downscale` to false. Pixel Party XL’s author asks that the model not be hosted as a public service.
+
+Qwen Image Edit 2511 defaults to **40 steps** and **true CFG = 4**. FLUX.2 Dev defaults to **28 steps** and **guidance = 4**. Pixel-art SDXL models default to **25 steps** and **guidance = 7**.
 
 Paths are `<models-base>/<model_id>` (default base: `./models`). Override with `--models-base`, `--model-path`, or `--download-path`.
 
@@ -87,6 +99,14 @@ python inference.py --download-only --model qwen_edit_2511
 ```bash
 python inference.py --download-only --model flux2_dev
 # saves to ./models/flux2_dev
+```
+
+**Pixel-art SDXL models** (also fills `./models/_sdxl_pixel_shared` on first download):
+
+```bash
+python inference.py --download-only --model pixel_party_xl
+python inference.py --download-only --model pixel_art_xl
+python inference.py --download-only --model pixel_perfect_pony_sdxl
 ```
 
 Custom base directory:

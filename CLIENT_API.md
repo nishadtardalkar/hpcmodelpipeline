@@ -234,6 +234,9 @@ Only request after status is `done`.
 | `audio_duration_s` | float | audio models | seconds |
 | `resolution` | int | TRELLIS | `512`, `1024`, or `1536` |
 | `texture_size` | int | paint | typically `2048` or `4096` |
+| `width` / `height` | int | pixel-art SDXL | default `1024`; clamped 256–1536, multiples of 8 |
+| `pixel_downscale` | bool | pixel-art SDXL | default `true`; 8× nearest-neighbor shrink |
+| `pixel_downscale_factor` | int | pixel-art SDXL | default `8` |
 | `mesh` | object | Hunyuan paint | see below |
 
 ### `images[]` entry
@@ -324,6 +327,9 @@ Use `/api/models` at runtime; this table is for offline script authoring.
 |------------|----------|--------|------|--------|----------------------|
 | `qwen_edit_2511` | image_edit | required | no | PNG | steps=40, guidance=1, true_cfg=4 |
 | `flux2_dev` | text_to_image | optional | no | PNG | steps=28, guidance=4 |
+| `pixel_party_xl` | text_to_image | none | no | PNG | steps=25, guidance=7; auto-appends `. in pixel art style`; 1024 canvas then 8× nearest downscale |
+| `pixel_art_xl` | text_to_image | none | no | PNG | steps=25, guidance=7; 1024 canvas then 8× nearest downscale |
+| `pixel_perfect_pony_sdxl` | text_to_image | none | no | PNG | steps=25, guidance=7; auto-appends `PXLART`; 1024 canvas then 8× nearest downscale |
 | `trellis2_4b` | image_to_3d | required | no | GLB | `resolution` ∈ {512,1024,1536}, default 1024 |
 | `hunyuan3d_paintpbr` | mesh_texture | required | **required** | GLB | `texture_size` default 4096; prompt optional |
 | `ace_step_15` | text_to_audio | none | no | WAV | steps=8; UI default duration 60s (**note:** duration is read but not currently passed into the ACE pipeline call) |
@@ -348,6 +354,27 @@ Use `/api/models` at runtime; this table is for offline script authoring.
   "images": [
     { "data_b64": "<...>", "mime": "image/jpeg" }
   ]
+}
+```
+
+### Pixel-art SDXL
+
+Optional fields: `width`, `height` (default 1024, clamped 256–1536, multiples of 8), `pixel_downscale` (default true), `pixel_downscale_factor` (default 8).
+
+```json
+{
+  "model": "pixel_art_xl",
+  "prompt": "pixel art planet icon, top-down rocky world",
+  "negative_prompt": "",
+  "seed": 0,
+  "num_inference_steps": 25,
+  "guidance_scale": 7.0,
+  "true_cfg_scale": 1.0,
+  "num_images_per_prompt": 1,
+  "images": [],
+  "width": 1024,
+  "height": 1024,
+  "pixel_downscale": true
 }
 ```
 

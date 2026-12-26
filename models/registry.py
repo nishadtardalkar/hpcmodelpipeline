@@ -8,6 +8,9 @@ from models.ace_step import AceStepBackend
 from models.base import ModelBackend
 from models.flux2_dev import Flux2DevBackend
 from models.hunyuan3d_paint import Hunyuan3DPaintBackend
+from models.pixel_art_xl import PixelArtXLBackend
+from models.pixel_party_xl import PixelPartyXLBackend
+from models.pixel_perfect_pony_sdxl import PixelPerfectPonySdxlBackend
 from models.qwen_edit_2511 import QwenEdit2511Backend
 from models.stable_audio import StableAudioOpenBackend
 from models.trellis2_4b import Trellis24BBackend
@@ -18,6 +21,9 @@ BACKENDS: dict[str, ModelBackend] = {
     AceStepBackend.id: AceStepBackend(),
     Flux2DevBackend.id: Flux2DevBackend(),
     Hunyuan3DPaintBackend.id: Hunyuan3DPaintBackend(),
+    PixelArtXLBackend.id: PixelArtXLBackend(),
+    PixelPartyXLBackend.id: PixelPartyXLBackend(),
+    PixelPerfectPonySdxlBackend.id: PixelPerfectPonySdxlBackend(),
     QwenEdit2511Backend.id: QwenEdit2511Backend(),
     StableAudioOpenBackend.id: StableAudioOpenBackend(),
     Trellis24BBackend.id: Trellis24BBackend(),
