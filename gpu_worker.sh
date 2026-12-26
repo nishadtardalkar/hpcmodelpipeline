@@ -55,9 +55,7 @@ if [[ -z "${SLURM_JOB_ID:-}" ]]; then
   exec sbatch \
     --partition="${PARTITION}" \
     --gres="gpu:${GPU_TYPE}:1" \
-    --time="${TIME_LIMIT}" \
-    --mem="${MEM}" \
-    --job-name="hpc-${MODEL}" \
+    --qos="gpu" \
     --output="logs/gpu_worker.${MODEL}.%j.out" \
     --error="logs/gpu_worker.${MODEL}.%j.err" \
     --export=ALL \
