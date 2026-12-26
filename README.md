@@ -20,6 +20,7 @@ models/
   pixel_perfect_pony_sdxl.py  # Pixel Perfect Pony/SDXL LoRA
 
 inference.py           # GPU worker CLI (--model, --session-key, …)
+gpu_worker.sh          # Slurm GPU job: bash gpu_worker.sh <model> <session-key>
 login_node_server.py   # blind gateway + /api/models
 job_crypto.py          # AES-GCM envelopes
 templates/index.html   # model picker + encrypt in browser
@@ -118,14 +119,30 @@ python inference.py --download-only --model qwen_edit_2511 \
 
 ### 3) GPU worker
 
-Start one worker per model (same session key, matching `--model` in UI):
+Start one worker per model (same session key, matching `--model` in UI). From the login node, submit the batch job instead of `salloc` + `python inference.py`:
+
+```bash
+bash gpu_worker.sh pixel_art_xl "<key>"
+bash gpu_worker.sh qwen_edit_2511 "<key>"
+bash gpu_worker.sh flux2_dev "<key>"
+```
+
+The script submits itself with `sbatch` (`--partition=gpu --gres=gpu:l40s:1` by default) and then runs:
+
+```bash
+python inference.py --model <model> --session-key "<key>" --pipeline-root ./jobs/
+```
+
+Override the GPU type when needed:
+
+```bash
+GPU_TYPE=a100 bash gpu_worker.sh flux2_dev "<key>"
+```
+
+Logs go to `logs/gpu_worker.<model>.<jobid>.out`. Interactive fallback:
 
 ```bash
 python inference.py --model qwen_edit_2511 --session-key "<key>" --pipeline-root ./jobs/
-```
-
-```bash
-python inference.py --model flux2_dev --session-key "<key>" --pipeline-root ./jobs/
 ```
 
 ## Adding a model

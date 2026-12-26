@@ -8,6 +8,11 @@
       body {
         font-family: Arial, sans-serif;
         margin: 2rem;
+      }
+      form,
+      h1,
+      body > p,
+      body > .note {
         max-width: 760px;
       }
       h1 {
@@ -19,6 +24,9 @@
         padding: 1rem;
         border-radius: 8px;
         margin-bottom: 1rem;
+      }
+      .panel {
+        overflow-x: auto;
       }
       label {
         display: block;
@@ -47,22 +55,36 @@
         white-space: pre-wrap;
       }
       #preview {
-        max-width: 100%;
+        width: auto;
+        height: auto;
+        max-width: none;
         margin-top: 1rem;
         display: none;
+        image-rendering: auto;
+      }
+      #preview.pixelated,
+      #variantGrid img.pixelated {
+        image-rendering: pixelated;
       }
       #variantGrid {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
+        display: flex;
+        flex-wrap: wrap;
         gap: 0.75rem;
         margin-top: 1rem;
       }
       #variantGrid figure {
         margin: 0;
+        width: max-content;
       }
-      #variantGrid img,
+      #variantGrid img {
+        width: auto;
+        height: auto;
+        max-width: none;
+        display: block;
+      }
       #variantGrid audio {
         width: 100%;
+        min-width: 280px;
       }
       #variantGrid figcaption {
         font-size: 0.85rem;
@@ -225,6 +247,8 @@
       const promptLabel = document.getElementById("promptLabel");
       const diffusionParams = document.getElementById("diffusionParams");
 
+      showImageAtNativeSize(previewEl);
+
       let models = [];
       let currentJobId = null;
       let pollTimer = null;
@@ -260,6 +284,20 @@
           throw new Error(`Encrypted result missing for variant ${index}.`);
         }
         return decryptOutputBytes(sessionKeyBytes, await resultResp.blob());
+      }
+
+      function showImageAtNativeSize(img) {
+        img.addEventListener("load", () => {
+          img.removeAttribute("width");
+          img.removeAttribute("height");
+          img.style.width = `${img.naturalWidth}px`;
+          img.style.height = `${img.naturalHeight}px`;
+          const small =
+            img.naturalWidth > 0 &&
+            img.naturalHeight > 0 &&
+            (img.naturalWidth <= 256 || img.naturalHeight <= 256);
+          img.classList.toggle("pixelated", small);
+        });
       }
 
       function addDownloadLink(blob, filename, label) {
@@ -324,6 +362,7 @@
           } else if (kind === "image") {
             const img = document.createElement("img");
             img.alt = `Variant ${i + 1}`;
+            showImageAtNativeSize(img);
             img.src = URL.createObjectURL(blob);
             figure.appendChild(img);
           }
