@@ -290,12 +290,17 @@
         img.addEventListener("load", () => {
           img.removeAttribute("width");
           img.removeAttribute("height");
-          img.style.width = `${img.naturalWidth}px`;
-          img.style.height = `${img.naturalHeight}px`;
           const small =
             img.naturalWidth > 0 &&
             img.naturalHeight > 0 &&
             (img.naturalWidth <= 256 || img.naturalHeight <= 256);
+          const scale = small
+            ? img.naturalWidth <= 64 || img.naturalHeight <= 64
+              ? 8
+              : 4
+            : 1;
+          img.style.width = `${img.naturalWidth * scale}px`;
+          img.style.height = `${img.naturalHeight * scale}px`;
           img.classList.toggle("pixelated", small);
         });
       }

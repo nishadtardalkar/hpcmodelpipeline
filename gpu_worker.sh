@@ -27,7 +27,7 @@ set -euo pipefail
 
 usage() {
   echo "Usage: bash gpu_worker.sh <model> <session-key>" >&2
-  echo "Example: bash gpu_worker.sh pixel_art_xl '<session-key>'" >&2
+  echo "Example: bash gpu_worker.sh rd_flow_64 '<session-key>'" >&2
   exit 1
 }
 
@@ -55,7 +55,8 @@ if [[ -z "${SLURM_JOB_ID:-}" ]]; then
   exec sbatch \
     --partition="${PARTITION}" \
     --gres="gpu:${GPU_TYPE}:1" \
-    --qos="gpu" \
+    --time="${TIME_LIMIT}" \
+    --qos="short_gpu" \
     --output="logs/gpu_worker.${MODEL}.%j.out" \
     --error="logs/gpu_worker.${MODEL}.%j.err" \
     --export=ALL \
