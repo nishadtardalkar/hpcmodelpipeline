@@ -18,10 +18,13 @@ from models.hf_utils import snapshot_download_repo
 HF_ID = "black-forest-labs/FLUX.2-dev"
 _GIB = 1024 ** 3
 # Leave room for activations, CUDA graphs, and allocator slack.
-_ACTIVATION_HEADROOM = 6 * _GIB
+_ACTIVATION_HEADROOM = 8 * _GIB
 _ENCODER_HEADROOM = 4 * _GIB
 # A successfully FP8-quantized Mistral encoder is ~23 GiB; BF16 is ~45 GiB.
 _FP8_ENCODER_MAX_BYTES = 32 * _GIB
+# Model CPU offload keeps one full component on the GPU. That still OOMs on
+# 48 GB cards when the resident transformer fills ~43.7 GiB of a 44.4 GiB L40S.
+_MODEL_OFFLOAD_MIN_VRAM = 70 * _GIB
 
 # Keep the FLUX.2 I/O boundary in BF16; quantize the block Linear layers.
 FLUX2_FP8_SKIP_MODULES = [
@@ -160,25 +163,85 @@ def _ensure_fp8_components(pipe: Any) -> None:
         _quantize_linear(pipe.transformer, tuple(FLUX2_FP8_SKIP_MODULES))
 
 
+def _cuda_allocated() -> int:
+    if not torch.cuda.is_available():
+        return 0
+    torch.cuda.synchronize()
+    return int(torch.cuda.memory_allocated())
+
+
+def _empty_cuda() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+
+
+def _enable_vae_tiling(pipe: Any) -> None:
+    vae = getattr(pipe, "vae", None)
+    if vae is None:
+        return
+    if hasattr(vae, "enable_tiling"):
+        vae.enable_tiling()
+    if hasattr(vae, "enable_slicing"):
+        vae.enable_slicing()
+
+
 def _enable_transformer_group_offload(pipe: Any) -> None:
     onload = torch.device("cuda")
     offload = torch.device("cpu")
     if hasattr(pipe.transformer, "enable_group_offload"):
-        pipe.transformer.enable_group_offload(
-            onload_device=onload,
-            offload_device=offload,
-            offload_type="leaf_level",
-        )
-        return
+        kwargs = {
+            "onload_device": onload,
+            "offload_device": offload,
+            "offload_type": "leaf_level",
+            "use_stream": True,
+            "low_cpu_mem_usage": True,
+        }
+        try:
+            pipe.transformer.enable_group_offload(**kwargs)
+            return
+        except TypeError:
+            pipe.transformer.enable_group_offload(
+                onload_device=onload,
+                offload_device=offload,
+                offload_type="leaf_level",
+            )
+            return
+        except Exception as exc:
+            print(f"flux2_dev group offload failed ({exc}); using sequential CPU offload")
     pipe.enable_sequential_cpu_offload()
 
 
+def _transformer_fits_on_cuda(pipe: Any, vram: int) -> bool:
+    """Move the transformer to CUDA and keep it only if activations still fit."""
+    try:
+        pipe.transformer.to("cuda")
+    except torch.cuda.OutOfMemoryError:
+        pipe.transformer.to("cpu")
+        _empty_cuda()
+        print("flux2_dev transformer CUDA move OOM; using group offload")
+        return False
+
+    used = _cuda_allocated()
+    fits = used + _ACTIVATION_HEADROOM <= vram
+    print(
+        f"flux2_dev transformer_cuda={used / _GIB:.1f}GiB "
+        f"headroom={_ACTIVATION_HEADROOM / _GIB:.1f}GiB fits={fits}"
+    )
+    if not fits:
+        pipe.transformer.to("cpu")
+        _empty_cuda()
+    return fits
+
+
 def _place_flux2_pipeline(pipe: Any, *, quantized: bool) -> str:
-    """Place FLUX.2 from measured component sizes and GPU capacity.
+    """Place FLUX.2 from measured sizes and a live CUDA probe.
 
     The BF16 Mistral encoder is ~45 GiB and does not fit on a 44.4 GiB L40S.
     Flux2Pipeline.encode_prompt also forces the encoder onto CUDA, so an
-    oversized encoder has to stay on CPU and run there.
+    oversized encoder has to stay on CPU and run there. Model CPU offload
+    still parks the whole transformer on the GPU; on L40S that leaves no
+    room for the first denoise activations.
     """
     vram = _gpu_total_memory()
     sizes = _component_sizes(pipe)
@@ -188,20 +251,33 @@ def _place_flux2_pipeline(pipe: Any, *, quantized: bool) -> str:
     encoder_fits = encoder + _ENCODER_HEADROOM <= vram
     transformer_fits = transformer + _ACTIVATION_HEADROOM <= vram
     all_fit = encoder + transformer + vae + _ACTIVATION_HEADROOM <= vram
+    _enable_vae_tiling(pipe)
 
-    pipe._hpc_encode_on_cpu = not encoder_fits
+    pipe._hpc_encode_on_cpu = True
+    placement = "cpu-text-encoder+transformer-group-offload"
 
     if all_fit:
-        pipe.to("cuda")
-        placement = "cuda"
-    elif encoder_fits and transformer_fits:
+        try:
+            pipe.to("cuda")
+            if _cuda_allocated() + _ACTIVATION_HEADROOM <= vram:
+                pipe._hpc_encode_on_cpu = False
+                placement = "cuda"
+            else:
+                pipe.to("cpu")
+                _empty_cuda()
+        except torch.cuda.OutOfMemoryError:
+            pipe.to("cpu")
+            _empty_cuda()
+
+    if placement != "cuda" and vram >= _MODEL_OFFLOAD_MIN_VRAM and encoder_fits and transformer_fits:
         pipe.enable_model_cpu_offload()
+        pipe._hpc_encode_on_cpu = False
         placement = "model-cpu-offload"
-    else:
+    elif placement != "cuda":
         pipe.text_encoder.to("cpu")
         pipe.vae.to("cuda")
-        if transformer_fits:
-            pipe.transformer.to("cuda")
+        pipe._hpc_encode_on_cpu = True
+        if _transformer_fits_on_cuda(pipe, vram):
             placement = "cpu-text-encoder"
         else:
             _enable_transformer_group_offload(pipe)
@@ -210,7 +286,7 @@ def _place_flux2_pipeline(pipe: Any, *, quantized: bool) -> str:
     print(
         f"flux2_dev placement={placement} "
         f"gpu_vram={vram / _GIB:.1f}GiB quantization={'fp8' if quantized else 'none'} "
-        f"{_format_sizes(sizes)}"
+        f"{_format_sizes(sizes)} cuda_allocated={_cuda_allocated() / _GIB:.1f}GiB"
     )
     return placement
 
@@ -280,6 +356,8 @@ class Flux2DevBackend(ModelBackend):
         with torch.inference_mode():
             if getattr(pipeline, "_hpc_encode_on_cpu", False):
                 # encode_prompt() otherwise moves the full encoder onto CUDA.
+                print("flux2_dev encoding prompt on CPU")
+                pipeline.text_encoder.to("cpu")
                 prompt_embeds, _ = pipeline.encode_prompt(
                     prompt=payload["prompt"],
                     device=torch.device("cpu"),
