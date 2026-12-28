@@ -19,6 +19,9 @@ HF_ID = "black-forest-labs/FLUX.2-dev"
 _GIB = 1024 ** 3
 # Leave room for activations, CUDA graphs, and allocator slack.
 _ACTIVATION_HEADROOM = 6 * _GIB
+_ENCODER_HEADROOM = 4 * _GIB
+# A successfully FP8-quantized Mistral encoder is ~23 GiB; BF16 is ~45 GiB.
+_FP8_ENCODER_MAX_BYTES = 32 * _GIB
 
 # Keep the FLUX.2 I/O boundary in BF16; quantize the block Linear layers.
 FLUX2_FP8_SKIP_MODULES = [
@@ -45,11 +48,6 @@ def _flux2_fp8_quant_config() -> tuple[Any, str]:
     try:
         from diffusers import PipelineQuantizationConfig
         from diffusers import TorchAoConfig as DiffusersTorchAoConfig
-        from torchao.quantization import (
-            Float8DynamicActivationFloat8WeightConfig,
-            Float8WeightOnlyConfig,
-            PerRow,
-        )
         from transformers import TorchAoConfig as TransformersTorchAoConfig
     except ImportError as exc:
         raise ImportError(
@@ -57,28 +55,40 @@ def _flux2_fp8_quant_config() -> tuple[Any, str]:
             "`pip install -r requirements-gpu.txt`."
         ) from exc
 
-    major, minor = _cuda_compute_capability()
-    # Native FP8 tensor cores start at compute capability 8.9 (L40S, H100, …).
-    if (major, minor) >= (8, 9):
-        quant_type = Float8DynamicActivationFloat8WeightConfig(granularity=PerRow())
-        scheme = "fp8-dynamic-per-row"
-    else:
-        quant_type = Float8WeightOnlyConfig()
-        scheme = "fp8-weight-only"
-
     pipeline_quant_config = PipelineQuantizationConfig(
         quant_mapping={
             "transformer": DiffusersTorchAoConfig(
-                quant_type,
+                _fp8_quant_type(),
                 modules_to_not_convert=FLUX2_FP8_SKIP_MODULES,
             ),
             "text_encoder": TransformersTorchAoConfig(
-                quant_type,
+                _fp8_quant_type(),
                 modules_to_not_convert=["lm_head"],
             ),
         }
     )
-    return pipeline_quant_config, scheme
+    return pipeline_quant_config, _fp8_scheme()
+
+
+def _fp8_scheme() -> str:
+    major, minor = _cuda_compute_capability()
+    if (major, minor) >= (8, 9):
+        return "fp8-dynamic-per-row"
+    return "fp8-weight-only"
+
+
+def _fp8_quant_type() -> Any:
+    from torchao.quantization import (
+        Float8DynamicActivationFloat8WeightConfig,
+        Float8WeightOnlyConfig,
+        PerRow,
+    )
+
+    major, minor = _cuda_compute_capability()
+    # Native FP8 tensor cores start at compute capability 8.9 (L40S, H100, …).
+    if (major, minor) >= (8, 9):
+        return Float8DynamicActivationFloat8WeightConfig(granularity=PerRow())
+    return Float8WeightOnlyConfig()
 
 
 def _gpu_total_memory() -> int:
@@ -87,66 +97,120 @@ def _gpu_total_memory() -> int:
     return int(torch.cuda.get_device_properties(0).total_memory)
 
 
-def _enable_group_offload(pipe: Any) -> None:
-    """Keep only active layer groups on the GPU. Needed when a whole component exceeds VRAM."""
+def _tensor_nbytes(tensor: torch.Tensor) -> int:
+    flatten = getattr(tensor, "__tensor_flatten__", None)
+    if callable(flatten):
+        names = flatten()[0]
+        return sum(_tensor_nbytes(getattr(tensor, name)) for name in names)
+    return int(tensor.numel() * tensor.element_size())
+
+
+def _module_nbytes(module: Any) -> int:
+    if module is None:
+        return 0
+    try:
+        from torchao.utils import get_model_size_in_bytes
+
+        return int(get_model_size_in_bytes(module))
+    except Exception:
+        total = 0
+        for tensor in list(module.parameters()) + list(module.buffers()):
+            total += _tensor_nbytes(tensor)
+        return total
+
+
+def _component_sizes(pipe: Any) -> dict[str, int]:
+    return {
+        "text_encoder": _module_nbytes(getattr(pipe, "text_encoder", None)),
+        "transformer": _module_nbytes(getattr(pipe, "transformer", None)),
+        "vae": _module_nbytes(getattr(pipe, "vae", None)),
+    }
+
+
+def _format_sizes(sizes: dict[str, int]) -> str:
+    return " ".join(f"{name}={nbytes / _GIB:.1f}GiB" for name, nbytes in sizes.items())
+
+
+def _ensure_fp8_components(pipe: Any) -> None:
+    """Quantize on CPU if pipeline load left a component in BF16."""
+    from torchao.quantization import quantize_
+
+    quant_type = _fp8_quant_type()
+
+    def _quantize_linear(module: Any, skip_names: tuple[str, ...]) -> None:
+        def filter_fn(mod: torch.nn.Module, fqn: str) -> bool:
+            if not isinstance(mod, torch.nn.Linear):
+                return False
+            return not any(skip in fqn for skip in skip_names)
+
+        quantize_(module, quant_type, filter_fn=filter_fn, device=torch.device("cpu"))
+
+    sizes = _component_sizes(pipe)
+    if sizes["text_encoder"] > _FP8_ENCODER_MAX_BYTES:
+        print(
+            "flux2_dev text_encoder still large after load; "
+            f"quantizing on CPU ({sizes['text_encoder'] / _GIB:.1f}GiB)"
+        )
+        _quantize_linear(pipe.text_encoder, ("lm_head",))
+    if sizes["transformer"] > 40 * _GIB:
+        print(
+            "flux2_dev transformer still large after load; "
+            f"quantizing on CPU ({sizes['transformer'] / _GIB:.1f}GiB)"
+        )
+        _quantize_linear(pipe.transformer, tuple(FLUX2_FP8_SKIP_MODULES))
+
+
+def _enable_transformer_group_offload(pipe: Any) -> None:
     onload = torch.device("cuda")
     offload = torch.device("cpu")
-    if hasattr(pipe, "enable_group_offload"):
-        pipe.enable_group_offload(
+    if hasattr(pipe.transformer, "enable_group_offload"):
+        pipe.transformer.enable_group_offload(
             onload_device=onload,
             offload_device=offload,
             offload_type="leaf_level",
         )
         return
-
-    from diffusers.hooks import apply_group_offloading
-
-    pipe.transformer.enable_group_offload(
-        onload_device=onload,
-        offload_device=offload,
-        offload_type="leaf_level",
-    )
-    pipe.vae.enable_group_offload(
-        onload_device=onload,
-        offload_device=offload,
-        offload_type="leaf_level",
-    )
-    apply_group_offloading(
-        pipe.text_encoder,
-        onload_device=onload,
-        offload_device=offload,
-        offload_type="leaf_level",
-    )
+    pipe.enable_sequential_cpu_offload()
 
 
 def _place_flux2_pipeline(pipe: Any, *, quantized: bool) -> str:
-    """Put the pipeline on GPU, or offload, based on measured VRAM.
+    """Place FLUX.2 from measured component sizes and GPU capacity.
 
-    FLUX.2 Dev cannot keep the transformer, Mistral encoder, and VAE resident
-    together on a 48 GB L40S, even after FP8. Model CPU offload keeps one
-    component on the GPU at a time.
+    The BF16 Mistral encoder is ~45 GiB and does not fit on a 44.4 GiB L40S.
+    Flux2Pipeline.encode_prompt also forces the encoder onto CUDA, so an
+    oversized encoder has to stay on CPU and run there.
     """
     vram = _gpu_total_memory()
-    if quantized:
-        full_weights = 58 * _GIB
-        largest_component = 34 * _GIB
-    else:
-        full_weights = 120 * _GIB
-        largest_component = 68 * _GIB
+    sizes = _component_sizes(pipe)
+    encoder = sizes["text_encoder"]
+    transformer = sizes["transformer"]
+    vae = sizes["vae"]
+    encoder_fits = encoder + _ENCODER_HEADROOM <= vram
+    transformer_fits = transformer + _ACTIVATION_HEADROOM <= vram
+    all_fit = encoder + transformer + vae + _ACTIVATION_HEADROOM <= vram
 
-    if vram >= full_weights + _ACTIVATION_HEADROOM:
+    pipe._hpc_encode_on_cpu = not encoder_fits
+
+    if all_fit:
         pipe.to("cuda")
         placement = "cuda"
-    elif vram >= largest_component + _ACTIVATION_HEADROOM:
+    elif encoder_fits and transformer_fits:
         pipe.enable_model_cpu_offload()
         placement = "model-cpu-offload"
     else:
-        _enable_group_offload(pipe)
-        placement = "group-offload"
+        pipe.text_encoder.to("cpu")
+        pipe.vae.to("cuda")
+        if transformer_fits:
+            pipe.transformer.to("cuda")
+            placement = "cpu-text-encoder"
+        else:
+            _enable_transformer_group_offload(pipe)
+            placement = "cpu-text-encoder+transformer-group-offload"
 
     print(
         f"flux2_dev placement={placement} "
-        f"gpu_vram={vram / _GIB:.1f}GiB quantization={'fp8' if quantized else 'none'}"
+        f"gpu_vram={vram / _GIB:.1f}GiB quantization={'fp8' if quantized else 'none'} "
+        f"{_format_sizes(sizes)}"
     )
     return placement
 
@@ -194,6 +258,8 @@ class Flux2DevBackend(ModelBackend):
 
         # Load / quantize on CPU first so BF16 and FP8 weights never coexist in VRAM.
         pipe = Flux2Pipeline.from_pretrained(str(path.resolve()), **load_kwargs)
+        if self.quantization == "fp8":
+            _ensure_fp8_components(pipe)
         _place_flux2_pipeline(pipe, quantized=self.quantization == "fp8")
         pipe.set_progress_bar_config(disable=None)
         return pipe
@@ -204,13 +270,27 @@ class Flux2DevBackend(ModelBackend):
         seed = int(payload.get("seed", 0))
         generator = torch.Generator(device=device).manual_seed(seed)
         kwargs: dict[str, Any] = {
-            "prompt": payload["prompt"],
             "generator": generator,
             "num_inference_steps": int(payload.get("num_inference_steps", 28)),
             "guidance_scale": float(payload.get("guidance_scale", 4.0)),
         }
         if images:
             kwargs["image"] = images[0].convert("RGB")
+
         with torch.inference_mode():
+            if getattr(pipeline, "_hpc_encode_on_cpu", False):
+                # encode_prompt() otherwise moves the full encoder onto CUDA.
+                prompt_embeds, _ = pipeline.encode_prompt(
+                    prompt=payload["prompt"],
+                    device=torch.device("cpu"),
+                )
+                kwargs["prompt_embeds"] = prompt_embeds.to(
+                    device=device, dtype=torch.bfloat16
+                )
+                del prompt_embeds
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            else:
+                kwargs["prompt"] = payload["prompt"]
             out = pipeline(**kwargs)
         return out.images[0]
