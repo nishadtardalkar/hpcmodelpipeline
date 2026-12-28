@@ -58,6 +58,8 @@ RD Flow 64 draws native 64×64 RGBA pixel art with its own palette. It is traine
 
 Qwen Image Edit 2511 defaults to **40 steps** and **true CFG = 4**. FLUX.2 Dev defaults to **28 steps** and **guidance = 4**.
 
+FLUX.2 Dev can load in BF16 (default) or FP8. FP8 is a **worker load option**, not a job payload field: start the FLUX worker with `--quantization fp8` or `--fp8`. Jobs still use model id `flux2_dev`. FP8 quantizes the transformer and Mistral text encoder with TorchAO; the VAE stays BF16. L40S / H100 (`compute capability >= 8.9`) use dynamic FP8 activations and weights. Older GPUs such as A100 use FP8 weight-only. Install `torchao` from `requirements-gpu.txt`.
+
 Paths are `<models-base>/<model_id>` (default base: `./models`). Override with `--models-base`, `--model-path`, or `--download-path`.
 
 List models: `python inference.py --list-models`
@@ -130,6 +132,13 @@ Override the GPU type when needed:
 
 ```bash
 GPU_TYPE=a100 bash gpu_worker.sh flux2_dev "<key>"
+```
+
+Load FLUX.2 Dev in FP8:
+
+```bash
+QUANTIZATION=fp8 bash gpu_worker.sh flux2_dev "<key>"
+python inference.py --model flux2_dev --quantization fp8 --session-key "<key>" --pipeline-root ./jobs/
 ```
 
 Logs go to `logs/gpu_worker.<model>.<jobid>.out`. Interactive fallback:

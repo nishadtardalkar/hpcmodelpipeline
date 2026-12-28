@@ -1,9 +1,11 @@
 torch
+torchvision
 diffusers
 transformers>=4.57
 accelerate
 safetensors
 peft
+torchao
 pillow
 cryptography>=42.0
 huggingface_hub

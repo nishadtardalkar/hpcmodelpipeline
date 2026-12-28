@@ -10,6 +10,7 @@
 #   MEM=64G
 #   PIPELINE_ROOT=./jobs/
 #   MODELS_BASE=./models
+#   QUANTIZATION=fp8             (flux2_dev only)
 #   CONDA_ENV=<name-or-path>
 #   VENV=<path-to-venv>
 
@@ -48,6 +49,7 @@ TIME_LIMIT="${TIME_LIMIT:-08:00:00}"
 MEM="${MEM:-64G}"
 PIPELINE_ROOT="${PIPELINE_ROOT:-./jobs/}"
 MODELS_BASE="${MODELS_BASE:-./models}"
+QUANTIZATION="${QUANTIZATION:-none}"
 
 # Login node: submit this same script instead of holding an interactive salloc.
 if [[ -z "${SLURM_JOB_ID:-}" ]]; then
@@ -88,11 +90,12 @@ elif [[ -n "${VENV:-}" ]]; then
 fi
 
 echo "GPU worker job ${SLURM_JOB_ID} on $(hostname)"
-echo "model=${MODEL} pipeline_root=${PIPELINE_ROOT} models_base=${MODELS_BASE}"
+echo "model=${MODEL} pipeline_root=${PIPELINE_ROOT} models_base=${MODELS_BASE} quantization=${QUANTIZATION}"
 nvidia-smi || true
 
 exec python inference.py \
   --model "${MODEL}" \
   --session-key "${SESSION_KEY}" \
   --pipeline-root "${PIPELINE_ROOT}" \
-  --models-base "${MODELS_BASE}"
+  --models-base "${MODELS_BASE}" \
+  --quantization "${QUANTIZATION}"

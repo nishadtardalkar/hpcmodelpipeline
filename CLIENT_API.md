@@ -333,7 +333,7 @@ Use `/api/models` at runtime; this table is for offline script authoring.
 | `model` id | Category | Images | Mesh | Output | Recommended defaults |
 |------------|----------|--------|------|--------|----------------------|
 | `qwen_edit_2511` | image_edit | required | no | PNG | steps=40, guidance=1, true_cfg=4 |
-| `flux2_dev` | text_to_image | optional | no | PNG | steps=28, guidance=4 |
+| `flux2_dev` | text_to_image | optional | no | PNG | steps=28, guidance=4; FP8 is a worker `--quantization fp8` load option, jobs still use this id |
 | `rd_flow_64` | text_to_image | none | no | PNG | steps=16, guidance=4; native 64×64 RGBA; 512-token prompt cap; long 120–200 word captions work best |
 | `trellis2_4b` | image_to_3d | required | no | GLB | `resolution` ∈ {512,1024,1536}, default 1024 |
 | `hunyuan3d_paintpbr` | mesh_texture | required | **required** | GLB | `texture_size` default 4096; prompt optional |

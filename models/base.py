@@ -102,6 +102,13 @@ class ModelBackend(ABC):
     def download(self, dest: Path) -> None:
         """Fetch weights to *dest* (CPU only, no CUDA)."""
 
+    def configure_load(self, *, quantization: str | None = None) -> None:
+        """Apply worker load-time options before :meth:`load`."""
+        if quantization:
+            raise ValueError(
+                f"{self.id} does not support --quantization {quantization}"
+            )
+
     @abstractmethod
     def load(self, path: Path) -> Any:
         """Load pipeline on CUDA from local *path*."""

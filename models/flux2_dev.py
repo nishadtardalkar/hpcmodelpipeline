@@ -17,6 +17,66 @@ from models.hf_utils import snapshot_download_repo
 
 HF_ID = "black-forest-labs/FLUX.2-dev"
 
+# Keep the FLUX.2 I/O boundary in BF16; quantize the block Linear layers.
+FLUX2_FP8_SKIP_MODULES = [
+    "pos_embed",
+    "time_guidance_embed",
+    "double_stream_modulation_img",
+    "double_stream_modulation_txt",
+    "single_stream_modulation",
+    "x_embedder",
+    "context_embedder",
+    "norm_out",
+    "proj_out",
+]
+
+
+def _cuda_compute_capability() -> tuple[int, int]:
+    if not torch.cuda.is_available():
+        raise RuntimeError("FLUX.2 FP8 quantization requires a CUDA GPU")
+    return torch.cuda.get_device_capability(0)
+
+
+def _flux2_fp8_quant_config() -> tuple[Any, str]:
+    """Build a Diffusers pipeline quant config and describe the FP8 scheme."""
+    try:
+        from diffusers import PipelineQuantizationConfig
+        from diffusers import TorchAoConfig as DiffusersTorchAoConfig
+        from torchao.quantization import (
+            Float8DynamicActivationFloat8WeightConfig,
+            Float8WeightOnlyConfig,
+            PerRow,
+        )
+        from transformers import TorchAoConfig as TransformersTorchAoConfig
+    except ImportError as exc:
+        raise ImportError(
+            "FLUX.2 FP8 requires torchao. Install GPU deps with "
+            "`pip install -r requirements-gpu.txt`."
+        ) from exc
+
+    major, minor = _cuda_compute_capability()
+    # Native FP8 tensor cores start at compute capability 8.9 (L40S, H100, …).
+    if (major, minor) >= (8, 9):
+        quant_type = Float8DynamicActivationFloat8WeightConfig(granularity=PerRow())
+        scheme = "fp8-dynamic-per-row"
+    else:
+        quant_type = Float8WeightOnlyConfig()
+        scheme = "fp8-weight-only"
+
+    pipeline_quant_config = PipelineQuantizationConfig(
+        quant_mapping={
+            "transformer": DiffusersTorchAoConfig(
+                quant_type,
+                modules_to_not_convert=FLUX2_FP8_SKIP_MODULES,
+            ),
+            "text_encoder": TransformersTorchAoConfig(
+                quant_type,
+                modules_to_not_convert=["lm_head"],
+            ),
+        }
+    )
+    return pipeline_quant_config, scheme
+
 
 class Flux2DevBackend(ModelBackend):
     id = "flux2_dev"
@@ -27,17 +87,41 @@ class Flux2DevBackend(ModelBackend):
     output_kind = "image"
     output_mime = "image/png"
 
+    def __init__(self) -> None:
+        self.quantization: str | None = None
+
+    def configure_load(self, *, quantization: str | None = None) -> None:
+        if quantization in (None, "", "none"):
+            self.quantization = None
+            return
+        if quantization != "fp8":
+            raise ValueError(
+                f"flux2_dev supports --quantization fp8, got {quantization!r}"
+            )
+        self.quantization = "fp8"
+
     def download(self, dest: Path) -> None:
         snapshot_download_repo(dest, HF_ID)
 
     def load(self, path: Path) -> Any:
         from diffusers import Flux2Pipeline
 
-        pipe = Flux2Pipeline.from_pretrained(
-            str(path.resolve()),
-            torch_dtype=torch.bfloat16,
-            local_files_only=True,
-        )
+        load_kwargs: dict[str, Any] = {
+            "torch_dtype": torch.bfloat16,
+            "local_files_only": True,
+        }
+        if self.quantization == "fp8":
+            quant_config, scheme = _flux2_fp8_quant_config()
+            load_kwargs["quantization_config"] = quant_config
+            major, minor = _cuda_compute_capability()
+            print(
+                f"flux2_dev quantization=fp8 scheme={scheme} "
+                f"gpu_cc={major}.{minor}"
+            )
+
+        # Quantize on CPU, then move to CUDA, to avoid a GPU memory spike
+        # while BF16 and FP8 weights briefly coexist.
+        pipe = Flux2Pipeline.from_pretrained(str(path.resolve()), **load_kwargs)
         pipe.to("cuda")
         pipe.set_progress_bar_config(disable=None)
         return pipe

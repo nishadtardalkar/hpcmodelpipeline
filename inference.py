@@ -106,6 +106,17 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Print available models and exit.",
     )
+    parser.add_argument(
+        "--quantization",
+        choices=("none", "fp8"),
+        default="none",
+        help="Load-time quantization (fp8 is supported for flux2_dev).",
+    )
+    parser.add_argument(
+        "--fp8",
+        action="store_true",
+        help="Alias for --quantization fp8.",
+    )
     return parser.parse_args()
 
 
@@ -240,6 +251,10 @@ def main() -> None:
         return
 
     backend = get_backend(args.model)
+    quantization = "fp8" if args.fp8 else args.quantization
+    if quantization == "none":
+        quantization = None
+    backend.configure_load(quantization=quantization)
     weights_path = (
         args.model_path.resolve()
         if args.model_path
@@ -263,6 +278,7 @@ def main() -> None:
     session_key = parse_session_key(args.session_key)
     worker_id = uuid.uuid4().hex[:8]
     print(f"model={backend.id} path={weights_path}")
+    print(f"quantization={quantization or 'none'}")
     print(f"pipeline_root={SHARED_ROOT}")
     pipeline = backend.load(weights_path)
 
