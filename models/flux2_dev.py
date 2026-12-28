@@ -5,6 +5,7 @@ https://huggingface.co/black-forest-labs/FLUX.2-dev
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,8 @@ _FP8_ENCODER_MAX_BYTES = 32 * _GIB
 # Model CPU offload keeps one full component on the GPU. That still OOMs on
 # 48 GB cards when the resident transformer fills ~43.7 GiB of a 44.4 GiB L40S.
 _MODEL_OFFLOAD_MIN_VRAM = 70 * _GIB
+_TIGHT_GPU_MAX_SIDE = 1024
+_PARKED_VRAM_LIMIT = 4 * _GIB
 
 # Keep the FLUX.2 I/O boundary in BF16; quantize the block Linear layers.
 FLUX2_FP8_SKIP_MODULES = [
@@ -176,24 +179,121 @@ def _empty_cuda() -> None:
         torch.cuda.synchronize()
 
 
+def _target_device(device: str | torch.device) -> torch.device:
+    return torch.empty(0, device=device).device
+
+
+def _tensor_storage_devices(tensor: torch.Tensor) -> list[torch.device]:
+    flatten = getattr(tensor, "__tensor_flatten__", None)
+    if callable(flatten):
+        names = flatten()[0]
+        devices: list[torch.device] = []
+        for name in names:
+            devices.extend(_tensor_storage_devices(getattr(tensor, name)))
+        return devices or [tensor.device]
+    return [tensor.device]
+
+
+def _tensor_on_device(tensor: torch.Tensor, target: torch.device) -> bool:
+    return all(device == target for device in _tensor_storage_devices(tensor))
+
+
+def _force_tensor_device(tensor: torch.Tensor, target: torch.device) -> torch.Tensor:
+    """Move a tensor, including TorchAO subclasses whose storage lives in attrs."""
+    if _tensor_on_device(tensor, target):
+        return tensor
+    moved = tensor.to(target)
+    if type(tensor) is not torch.Tensor:
+        torch.utils.swap_tensors(tensor, moved)
+        del moved
+        return tensor
+    return moved
+
+
 def _module_needs_move(module: Any, device: str | torch.device) -> bool:
     if module is None:
         return False
-    target = torch.empty(0, device=device).device
+    target = _target_device(device)
     for tensor in list(module.parameters()) + list(module.buffers()):
-        if tensor.device != target:
+        if not _tensor_on_device(tensor, target):
             return True
     return False
 
 
 def _move_module(module: Any, device: str | torch.device) -> None:
-    """Move a module only when needed.
+    """Move every parameter and buffer, including TorchAO quantized weights.
 
-    TorchAO quantized weights cannot be rebuilt by ``Module._apply`` under
-    ``inference_mode``, and a redundant ``.to()`` still walks every parameter.
+    ``Module.to()`` can update the wrapper device while leaving qdata on CUDA.
+    ``swap_tensors`` replaces the live storage so CPU offload actually frees VRAM.
     """
-    if _module_needs_move(module, device):
-        module.to(device)
+    if module is None or not _module_needs_move(module, device):
+        return
+    target = _target_device(device)
+    for submodule in module.modules():
+        for name, param in list(submodule.named_parameters(recurse=False)):
+            if param is None:
+                continue
+            moved = _force_tensor_device(param, target)
+            if moved is not param:
+                setattr(submodule, name, torch.nn.Parameter(moved, requires_grad=False))
+        for name, buf in list(submodule.named_buffers(recurse=False)):
+            if buf is None:
+                continue
+            moved = _force_tensor_device(buf, target)
+            if moved is not buf:
+                submodule._buffers[name] = moved
+    gc.collect()
+    _empty_cuda()
+
+
+def _assert_cuda_below(limit: int, label: str) -> None:
+    used = _cuda_allocated()
+    print(f"flux2_dev {label} cuda_allocated={used / _GIB:.1f}GiB")
+    if used > limit:
+        raise RuntimeError(
+            f"FLUX.2 {label} left {used / _GIB:.1f}GiB on GPU; "
+            f"limit is {limit / _GIB:.1f}GiB"
+        )
+
+
+def _restore_transformer_if_needed(pipe: Any) -> None:
+    if getattr(pipe, "_hpc_transformer_resident", False):
+        _move_module(pipe.transformer, "cuda")
+
+
+def _park_transformer_if_needed(pipe: Any) -> bool:
+    if not getattr(pipe, "_hpc_transformer_resident", False):
+        return False
+    _move_module(pipe.transformer, "cpu")
+    _assert_cuda_below(_PARKED_VRAM_LIMIT, "transformer parked")
+    return True
+
+
+def _run_vae_with_transformer_parked(pipe: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Keep the resident transformer off GPU while the VAE encodes or decodes."""
+    parked = _park_transformer_if_needed(pipe)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        if parked:
+            _restore_transformer_if_needed(pipe)
+
+
+def _install_vae_transformer_swap(pipe: Any) -> None:
+    if getattr(pipe, "_hpc_vae_swap_installed", False):
+        return
+    orig_encode = pipe.vae.encode
+    orig_decode = pipe.vae.decode
+
+    def encode(*args: Any, **kwargs: Any) -> Any:
+        return _run_vae_with_transformer_parked(pipe, orig_encode, *args, **kwargs)
+
+    def decode(*args: Any, **kwargs: Any) -> Any:
+        return _run_vae_with_transformer_parked(pipe, orig_decode, *args, **kwargs)
+
+    pipe.vae.encode = encode
+    pipe.vae.decode = decode
+    pipe._hpc_vae_swap_installed = True
 
 
 def _enable_vae_tiling(pipe: Any) -> None:
@@ -323,6 +423,8 @@ def _place_flux2_pipeline(pipe: Any, *, quantized: bool) -> str:
 
     pipe._hpc_encode_on_cpu = True
     pipe._hpc_transformer_resident = False
+    pipe._hpc_encoder_fits_gpu = encoder + _ENCODER_HEADROOM <= vram
+    pipe._hpc_tight_vram = vram < _MODEL_OFFLOAD_MIN_VRAM
     placement = "cpu-text-encoder+transformer-group-offload"
 
     if all_fit:
@@ -346,14 +448,15 @@ def _place_flux2_pipeline(pipe: Any, *, quantized: bool) -> str:
         _move_module(pipe.text_encoder, "cpu")
         _move_module(pipe.vae, "cuda")
         pipe._hpc_encode_on_cpu = True
-        _enable_text_encoder_group_offload(pipe)
         if _transformer_fits_on_cuda(pipe, vram):
             pipe._hpc_transformer_resident = True
-            placement = "encoder-group-offload"
+            placement = "swap-encode"
         else:
             _enable_transformer_group_offload(pipe)
             pipe._hpc_transformer_resident = False
-            placement = "encoder+transformer-group-offload"
+            placement = "swap-encode+transformer-group-offload"
+        if pipe._hpc_tight_vram:
+            _install_vae_transformer_swap(pipe)
 
     print(
         f"flux2_dev placement={placement} "
@@ -412,22 +515,54 @@ class Flux2DevBackend(ModelBackend):
         pipe.set_progress_bar_config(disable=None)
         return pipe
 
-    def _encode_prompt_with_swap(self, pipeline: Any, prompt: str) -> torch.Tensor:
-        """Encode with the transformer resident and the encoder leaf-offloaded."""
-        print(
-            "flux2_dev encoding prompt with text encoder group offload "
-            f"cuda_allocated={_cuda_allocated() / _GIB:.1f}GiB"
-        )
+    def _encode_prompt_on_cpu(self, pipeline: Any, prompt: str) -> torch.Tensor:
+        """BF16 Mistral is ~45 GiB and cannot sit on a 44.4 GiB L40S, even alone."""
+        print("flux2_dev encoding prompt on CPU")
+        _move_module(pipeline.text_encoder, "cpu")
         prompt_embeds, _ = pipeline.encode_prompt(
             prompt=prompt,
-            device=torch.device("cuda"),
+            device=torch.device("cpu"),
         )
-        prompt_embeds = prompt_embeds.to(device="cuda", dtype=torch.bfloat16)
-        _empty_cuda()
+        return prompt_embeds.to(device="cuda", dtype=torch.bfloat16)
+
+    def _encode_prompt_with_swap(self, pipeline: Any, prompt: str) -> torch.Tensor:
+        """Park the transformer, encode on GPU, then restore the transformer."""
+        restore_transformer = bool(getattr(pipeline, "_hpc_transformer_resident", False))
         print(
-            "flux2_dev prompt encoded "
+            "flux2_dev encoding prompt on GPU; parking transformer "
             f"cuda_allocated={_cuda_allocated() / _GIB:.1f}GiB"
         )
+        if restore_transformer:
+            _park_transformer_if_needed(pipeline)
+        _move_module(pipeline.text_encoder, "cuda")
+        print(
+            "flux2_dev text encoder on GPU "
+            f"cuda_allocated={_cuda_allocated() / _GIB:.1f}GiB"
+        )
+        prompt_embeds = None
+        try:
+            prompt_embeds, _ = pipeline.encode_prompt(
+                prompt=prompt,
+                device=torch.device("cuda"),
+            )
+            prompt_embeds = prompt_embeds.to(device="cuda", dtype=torch.bfloat16)
+        finally:
+            _move_module(pipeline.text_encoder, "cpu")
+            parked = _cuda_allocated()
+            print(f"flux2_dev text encoder parked cuda_allocated={parked / _GIB:.1f}GiB")
+            if restore_transformer and parked <= _PARKED_VRAM_LIMIT:
+                _restore_transformer_if_needed(pipeline)
+            elif restore_transformer:
+                print("flux2_dev leaving transformer on CPU; encoder offload did not free VRAM")
+            print(
+                "flux2_dev prompt encoded "
+                f"cuda_allocated={_cuda_allocated() / _GIB:.1f}GiB"
+            )
+        if parked > _PARKED_VRAM_LIMIT:
+            raise RuntimeError(
+                "FLUX.2 text encoder CPU offload did not free VRAM: "
+                f"{parked / _GIB:.1f}GiB still allocated"
+            )
         return prompt_embeds
 
     def infer(self, pipeline: Any, payload: dict[str, Any]) -> Image.Image:
@@ -439,18 +574,39 @@ class Flux2DevBackend(ModelBackend):
             "generator": generator,
             "num_inference_steps": int(payload.get("num_inference_steps", 28)),
             "guidance_scale": float(payload.get("guidance_scale", 4.0)),
+            "caption_upsample_temperature": None,
         }
+        if getattr(pipeline, "_hpc_tight_vram", False):
+            if "height" in payload or not images:
+                kwargs["height"] = min(
+                    int(payload.get("height", _TIGHT_GPU_MAX_SIDE) or _TIGHT_GPU_MAX_SIDE),
+                    _TIGHT_GPU_MAX_SIDE,
+                )
+            if "width" in payload or not images:
+                kwargs["width"] = min(
+                    int(payload.get("width", _TIGHT_GPU_MAX_SIDE) or _TIGHT_GPU_MAX_SIDE),
+                    _TIGHT_GPU_MAX_SIDE,
+                )
         if images:
             kwargs["image"] = images[0].convert("RGB")
 
-        # Device swaps for TorchAO weights must happen outside inference_mode.
-        if getattr(pipeline, "_hpc_encode_on_cpu", False):
-            kwargs["prompt_embeds"] = self._encode_prompt_with_swap(
-                pipeline, payload["prompt"]
-            )
-        else:
-            kwargs["prompt"] = payload["prompt"]
+        try:
+            # TorchAO swaps cannot run under inference_mode.
+            if getattr(pipeline, "_hpc_encode_on_cpu", False):
+                if getattr(pipeline, "_hpc_encoder_fits_gpu", False):
+                    kwargs["prompt_embeds"] = self._encode_prompt_with_swap(
+                        pipeline, payload["prompt"]
+                    )
+                else:
+                    kwargs["prompt_embeds"] = self._encode_prompt_on_cpu(
+                        pipeline, payload["prompt"]
+                    )
+            else:
+                kwargs["prompt"] = payload["prompt"]
 
-        with torch.inference_mode():
-            out = pipeline(**kwargs)
-        return out.images[0]
+            with torch.no_grad():
+                out = pipeline(**kwargs)
+            return out.images[0]
+        finally:
+            gc.collect()
+            _empty_cuda()
