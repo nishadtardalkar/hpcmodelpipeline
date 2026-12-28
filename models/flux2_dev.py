@@ -176,6 +176,26 @@ def _empty_cuda() -> None:
         torch.cuda.synchronize()
 
 
+def _module_needs_move(module: Any, device: str | torch.device) -> bool:
+    if module is None:
+        return False
+    target = torch.empty(0, device=device).device
+    for tensor in list(module.parameters()) + list(module.buffers()):
+        if tensor.device != target:
+            return True
+    return False
+
+
+def _move_module(module: Any, device: str | torch.device) -> None:
+    """Move a module only when needed.
+
+    TorchAO quantized weights cannot be rebuilt by ``Module._apply`` under
+    ``inference_mode``, and a redundant ``.to()`` still walks every parameter.
+    """
+    if _module_needs_move(module, device):
+        module.to(device)
+
+
 def _enable_vae_tiling(pipe: Any) -> None:
     vae = getattr(pipe, "vae", None)
     if vae is None:
@@ -215,9 +235,9 @@ def _enable_transformer_group_offload(pipe: Any) -> None:
 def _transformer_fits_on_cuda(pipe: Any, vram: int) -> bool:
     """Move the transformer to CUDA and keep it only if activations still fit."""
     try:
-        pipe.transformer.to("cuda")
+        _move_module(pipe.transformer, "cuda")
     except torch.cuda.OutOfMemoryError:
-        pipe.transformer.to("cpu")
+        _move_module(pipe.transformer, "cpu")
         _empty_cuda()
         print("flux2_dev transformer CUDA move OOM; using group offload")
         return False
@@ -229,7 +249,7 @@ def _transformer_fits_on_cuda(pipe: Any, vram: int) -> bool:
         f"headroom={_ACTIVATION_HEADROOM / _GIB:.1f}GiB fits={fits}"
     )
     if not fits:
-        pipe.transformer.to("cpu")
+        _move_module(pipe.transformer, "cpu")
         _empty_cuda()
     return fits
 
@@ -254,6 +274,7 @@ def _place_flux2_pipeline(pipe: Any, *, quantized: bool) -> str:
     _enable_vae_tiling(pipe)
 
     pipe._hpc_encode_on_cpu = True
+    pipe._hpc_transformer_resident = False
     placement = "cpu-text-encoder+transformer-group-offload"
 
     if all_fit:
@@ -274,13 +295,15 @@ def _place_flux2_pipeline(pipe: Any, *, quantized: bool) -> str:
         pipe._hpc_encode_on_cpu = False
         placement = "model-cpu-offload"
     elif placement != "cuda":
-        pipe.text_encoder.to("cpu")
-        pipe.vae.to("cuda")
+        _move_module(pipe.text_encoder, "cpu")
+        _move_module(pipe.vae, "cuda")
         pipe._hpc_encode_on_cpu = True
         if _transformer_fits_on_cuda(pipe, vram):
+            pipe._hpc_transformer_resident = True
             placement = "cpu-text-encoder"
         else:
             _enable_transformer_group_offload(pipe)
+            pipe._hpc_transformer_resident = False
             placement = "cpu-text-encoder+transformer-group-offload"
 
     print(
@@ -340,6 +363,32 @@ class Flux2DevBackend(ModelBackend):
         pipe.set_progress_bar_config(disable=None)
         return pipe
 
+    def _encode_prompt_with_swap(self, pipeline: Any, prompt: str) -> torch.Tensor:
+        """Encode on GPU by parking the transformer, then restore placement.
+
+        The FP8 encoder is 23.6 GiB and fits on the L40S alone. TorchAO FP8
+        dynamic kernels need CUDA, and quantized ``.to()`` must stay outside
+        ``inference_mode``.
+        """
+        restore_transformer = bool(getattr(pipeline, "_hpc_transformer_resident", False))
+        print("flux2_dev encoding prompt on GPU; transformer parked on CPU")
+        if restore_transformer:
+            _move_module(pipeline.transformer, "cpu")
+            _empty_cuda()
+        _move_module(pipeline.text_encoder, "cuda")
+        try:
+            prompt_embeds, _ = pipeline.encode_prompt(
+                prompt=prompt,
+                device=torch.device("cuda"),
+            )
+            prompt_embeds = prompt_embeds.to(device="cuda", dtype=torch.bfloat16)
+        finally:
+            _move_module(pipeline.text_encoder, "cpu")
+            _empty_cuda()
+            if restore_transformer:
+                _move_module(pipeline.transformer, "cuda")
+        return prompt_embeds
+
     def infer(self, pipeline: Any, payload: dict[str, Any]) -> Image.Image:
         images = payload_to_images(payload)
         device = "cuda"
@@ -353,22 +402,14 @@ class Flux2DevBackend(ModelBackend):
         if images:
             kwargs["image"] = images[0].convert("RGB")
 
+        # Device swaps for TorchAO weights must happen outside inference_mode.
+        if getattr(pipeline, "_hpc_encode_on_cpu", False):
+            kwargs["prompt_embeds"] = self._encode_prompt_with_swap(
+                pipeline, payload["prompt"]
+            )
+        else:
+            kwargs["prompt"] = payload["prompt"]
+
         with torch.inference_mode():
-            if getattr(pipeline, "_hpc_encode_on_cpu", False):
-                # encode_prompt() otherwise moves the full encoder onto CUDA.
-                print("flux2_dev encoding prompt on CPU")
-                pipeline.text_encoder.to("cpu")
-                prompt_embeds, _ = pipeline.encode_prompt(
-                    prompt=payload["prompt"],
-                    device=torch.device("cpu"),
-                )
-                kwargs["prompt_embeds"] = prompt_embeds.to(
-                    device=device, dtype=torch.bfloat16
-                )
-                del prompt_embeds
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            else:
-                kwargs["prompt"] = payload["prompt"]
             out = pipeline(**kwargs)
         return out.images[0]
