@@ -125,6 +125,30 @@ def _module_nbytes(module: Any) -> int:
         return total
 
 
+def _reload_bf16_text_encoder(pipe: Any, model_path: Path) -> None:
+    """Keep a BF16 Mistral encoder on CPU for 48 GB GPUs.
+
+    TorchAO FP8 prompt encoding on CUDA left 14.5 GiB behind after the encoder
+    was moved back to CPU, which then blocked restoring the transformer.
+    """
+    from transformers import Mistral3ForConditionalGeneration
+
+    print("flux2_dev reloading BF16 text encoder on CPU")
+    old = getattr(pipe, "text_encoder", None)
+    pipe.text_encoder = None
+    del old
+    gc.collect()
+    encoder = Mistral3ForConditionalGeneration.from_pretrained(
+        str(model_path.resolve()),
+        subfolder="text_encoder",
+        torch_dtype=torch.bfloat16,
+        local_files_only=True,
+    )
+    encoder.eval()
+    encoder.to("cpu")
+    pipe.text_encoder = encoder
+
+
 def _component_sizes(pipe: Any) -> dict[str, int]:
     return {
         "text_encoder": _module_nbytes(getattr(pipe, "text_encoder", None)),
@@ -474,7 +498,7 @@ def _place_flux2_pipeline(pipe: Any, *, quantized: bool) -> str:
         pipe._hpc_encode_on_cpu = True
         if _transformer_fits_on_cuda(pipe, vram):
             pipe._hpc_transformer_resident = True
-            placement = "swap-encode"
+            placement = "bf16-cpu-text-encoder" if pipe._hpc_tight_vram else "swap-encode"
         else:
             _enable_transformer_group_offload(pipe)
             pipe._hpc_transformer_resident = False
@@ -535,6 +559,8 @@ class Flux2DevBackend(ModelBackend):
         pipe = Flux2Pipeline.from_pretrained(str(path.resolve()), **load_kwargs)
         if self.quantization == "fp8":
             _ensure_fp8_components(pipe)
+        if _gpu_total_memory() < _MODEL_OFFLOAD_MIN_VRAM:
+            _reload_bf16_text_encoder(pipe, path)
         _place_flux2_pipeline(pipe, quantized=self.quantization == "fp8")
         pipe.set_progress_bar_config(disable=None)
         return pipe
@@ -652,7 +678,11 @@ class Flux2DevBackend(ModelBackend):
         try:
             # TorchAO swaps cannot run under inference_mode.
             if getattr(pipeline, "_hpc_encode_on_cpu", False):
-                if getattr(pipeline, "_hpc_encoder_fits_gpu", False):
+                if getattr(pipeline, "_hpc_tight_vram", False):
+                    kwargs["prompt_embeds"] = self._encode_prompt_on_cpu(
+                        pipeline, payload["prompt"]
+                    )
+                elif getattr(pipeline, "_hpc_encoder_fits_gpu", False):
                     kwargs["prompt_embeds"] = self._encode_prompt_with_swap(
                         pipeline, payload["prompt"]
                     )
