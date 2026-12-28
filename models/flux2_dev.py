@@ -206,6 +206,54 @@ def _enable_vae_tiling(pipe: Any) -> None:
         vae.enable_slicing()
 
 
+def _enable_module_group_offload(module: Any, *, streamed: bool) -> None:
+    onload = torch.device("cuda")
+    offload = torch.device("cpu")
+    kwargs = {
+        "onload_device": onload,
+        "offload_device": offload,
+        "offload_type": "leaf_level",
+        "use_stream": streamed,
+        "low_cpu_mem_usage": True,
+    }
+    if hasattr(module, "enable_group_offload"):
+        try:
+            module.enable_group_offload(**kwargs)
+            return
+        except TypeError:
+            module.enable_group_offload(
+                onload_device=onload,
+                offload_device=offload,
+                offload_type="leaf_level",
+            )
+            return
+
+    from diffusers.hooks import apply_group_offloading
+
+    try:
+        apply_group_offloading(module, **kwargs)
+    except TypeError:
+        apply_group_offloading(
+            module,
+            onload_device=onload,
+            offload_device=offload,
+            offload_type="leaf_level",
+        )
+
+
+def _enable_text_encoder_group_offload(pipe: Any) -> None:
+    """Keep only active Mistral layers on the GPU during prompt encoding.
+
+    Moving the full TorchAO transformer with ``.to("cpu")`` can leave the
+    quantized storage on CUDA. Leaf offload avoids parking the 30.8 GiB
+    transformer and never materializes the 23.6 GiB encoder on the L40S.
+    """
+    _move_module(pipe.text_encoder, "cpu")
+    # Streams plus TorchAO tensor subclasses have produced device mismatches.
+    _enable_module_group_offload(pipe.text_encoder, streamed=False)
+    pipe._hpc_encoder_group_offload = True
+
+
 def _enable_transformer_group_offload(pipe: Any) -> None:
     onload = torch.device("cuda")
     offload = torch.device("cpu")
@@ -298,13 +346,14 @@ def _place_flux2_pipeline(pipe: Any, *, quantized: bool) -> str:
         _move_module(pipe.text_encoder, "cpu")
         _move_module(pipe.vae, "cuda")
         pipe._hpc_encode_on_cpu = True
+        _enable_text_encoder_group_offload(pipe)
         if _transformer_fits_on_cuda(pipe, vram):
             pipe._hpc_transformer_resident = True
-            placement = "cpu-text-encoder"
+            placement = "encoder-group-offload"
         else:
             _enable_transformer_group_offload(pipe)
             pipe._hpc_transformer_resident = False
-            placement = "cpu-text-encoder+transformer-group-offload"
+            placement = "encoder+transformer-group-offload"
 
     print(
         f"flux2_dev placement={placement} "
@@ -364,29 +413,21 @@ class Flux2DevBackend(ModelBackend):
         return pipe
 
     def _encode_prompt_with_swap(self, pipeline: Any, prompt: str) -> torch.Tensor:
-        """Encode on GPU by parking the transformer, then restore placement.
-
-        The FP8 encoder is 23.6 GiB and fits on the L40S alone. TorchAO FP8
-        dynamic kernels need CUDA, and quantized ``.to()`` must stay outside
-        ``inference_mode``.
-        """
-        restore_transformer = bool(getattr(pipeline, "_hpc_transformer_resident", False))
-        print("flux2_dev encoding prompt on GPU; transformer parked on CPU")
-        if restore_transformer:
-            _move_module(pipeline.transformer, "cpu")
-            _empty_cuda()
-        _move_module(pipeline.text_encoder, "cuda")
-        try:
-            prompt_embeds, _ = pipeline.encode_prompt(
-                prompt=prompt,
-                device=torch.device("cuda"),
-            )
-            prompt_embeds = prompt_embeds.to(device="cuda", dtype=torch.bfloat16)
-        finally:
-            _move_module(pipeline.text_encoder, "cpu")
-            _empty_cuda()
-            if restore_transformer:
-                _move_module(pipeline.transformer, "cuda")
+        """Encode with the transformer resident and the encoder leaf-offloaded."""
+        print(
+            "flux2_dev encoding prompt with text encoder group offload "
+            f"cuda_allocated={_cuda_allocated() / _GIB:.1f}GiB"
+        )
+        prompt_embeds, _ = pipeline.encode_prompt(
+            prompt=prompt,
+            device=torch.device("cuda"),
+        )
+        prompt_embeds = prompt_embeds.to(device="cuda", dtype=torch.bfloat16)
+        _empty_cuda()
+        print(
+            "flux2_dev prompt encoded "
+            f"cuda_allocated={_cuda_allocated() / _GIB:.1f}GiB"
+        )
         return prompt_embeds
 
     def infer(self, pipeline: Any, payload: dict[str, Any]) -> Image.Image:
