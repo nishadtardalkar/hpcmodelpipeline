@@ -7,7 +7,7 @@
 #   GPU_TYPE=l40s|a100|h100|...   (default: l40s)
 #   PARTITION=gpu                (default: gpu)
 #   TIME_LIMIT=08:00:00
-#   MEM=64G
+#   MEM=64G                      (flux2_dev default: 160G)
 #   PIPELINE_ROOT=./jobs/
 #   MODELS_BASE=./models
 #   QUANTIZATION=fp8             (flux2_dev only)
@@ -46,7 +46,13 @@ fi
 GPU_TYPE="${GPU_TYPE:-l40s}"
 PARTITION="${PARTITION:-gpu}"
 TIME_LIMIT="${TIME_LIMIT:-08:00:00}"
-MEM="${MEM:-64G}"
+if [[ -z "${MEM:-}" ]]; then
+  if [[ "${MODEL}" == "flux2_dev" ]]; then
+    MEM=160G
+  else
+    MEM=64G
+  fi
+fi
 PIPELINE_ROOT="${PIPELINE_ROOT:-./jobs/}"
 MODELS_BASE="${MODELS_BASE:-./models}"
 QUANTIZATION="${QUANTIZATION:-none}"
@@ -58,6 +64,7 @@ if [[ -z "${SLURM_JOB_ID:-}" ]]; then
     --partition="${PARTITION}" \
     --gres="gpu:${GPU_TYPE}:1" \
     --time="${TIME_LIMIT}" \
+    --mem="${MEM}" \
     --qos="short_gpu" \
     --output="logs/gpu_worker.${MODEL}.%j.out" \
     --error="logs/gpu_worker.${MODEL}.%j.err" \

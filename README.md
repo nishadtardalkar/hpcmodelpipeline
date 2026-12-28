@@ -60,6 +60,8 @@ Qwen Image Edit 2511 defaults to **40 steps** and **true CFG = 4**. FLUX.2 Dev d
 
 FLUX.2 Dev can load in BF16 (default) or FP8. FP8 is a **worker load option**, not a job payload field: start the FLUX worker with `--quantization fp8` or `--fp8`. Jobs still use model id `flux2_dev`. FP8 quantizes the transformer and Mistral text encoder with TorchAO; the VAE stays BF16. L40S / H100 (`compute capability >= 8.9`) use dynamic FP8 activations and weights. Older GPUs such as A100 use FP8 weight-only. Install `torchao` from `requirements-gpu.txt`.
 
+The worker places FLUX.2 from measured VRAM. Cards that can hold the transformer, text encoder, and VAE together keep the full pipeline on the GPU. A 48 GB L40S uses model CPU offload with FP8, so only the active component occupies VRAM. BF16 on L40S uses group offload because the transformer alone is larger than 48 GB. Offload keeps weights in host RAM; request about **160G** for FLUX.2 Dev.
+
 Paths are `<models-base>/<model_id>` (default base: `./models`). Override with `--models-base`, `--model-path`, or `--download-path`.
 
 List models: `python inference.py --list-models`
@@ -122,7 +124,7 @@ bash gpu_worker.sh qwen_edit_2511 "<key>"
 bash gpu_worker.sh flux2_dev "<key>"
 ```
 
-The script submits itself with `sbatch` (`--partition=gpu --gres=gpu:l40s:1` by default) and then runs:
+The script submits itself with `sbatch` (`--partition=gpu --gres=gpu:l40s:1 --mem=64G` by default, **160G** for `flux2_dev`) and then runs:
 
 ```bash
 python inference.py --model <model> --session-key "<key>" --pipeline-root ./jobs/

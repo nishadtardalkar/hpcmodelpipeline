@@ -16,6 +16,9 @@ from models.base import ModelBackend
 from models.hf_utils import snapshot_download_repo
 
 HF_ID = "black-forest-labs/FLUX.2-dev"
+_GIB = 1024 ** 3
+# Leave room for activations, CUDA graphs, and allocator slack.
+_ACTIVATION_HEADROOM = 6 * _GIB
 
 # Keep the FLUX.2 I/O boundary in BF16; quantize the block Linear layers.
 FLUX2_FP8_SKIP_MODULES = [
@@ -78,6 +81,76 @@ def _flux2_fp8_quant_config() -> tuple[Any, str]:
     return pipeline_quant_config, scheme
 
 
+def _gpu_total_memory() -> int:
+    if not torch.cuda.is_available():
+        raise RuntimeError("FLUX.2 requires a CUDA GPU")
+    return int(torch.cuda.get_device_properties(0).total_memory)
+
+
+def _enable_group_offload(pipe: Any) -> None:
+    """Keep only active layer groups on the GPU. Needed when a whole component exceeds VRAM."""
+    onload = torch.device("cuda")
+    offload = torch.device("cpu")
+    if hasattr(pipe, "enable_group_offload"):
+        pipe.enable_group_offload(
+            onload_device=onload,
+            offload_device=offload,
+            offload_type="leaf_level",
+        )
+        return
+
+    from diffusers.hooks import apply_group_offloading
+
+    pipe.transformer.enable_group_offload(
+        onload_device=onload,
+        offload_device=offload,
+        offload_type="leaf_level",
+    )
+    pipe.vae.enable_group_offload(
+        onload_device=onload,
+        offload_device=offload,
+        offload_type="leaf_level",
+    )
+    apply_group_offloading(
+        pipe.text_encoder,
+        onload_device=onload,
+        offload_device=offload,
+        offload_type="leaf_level",
+    )
+
+
+def _place_flux2_pipeline(pipe: Any, *, quantized: bool) -> str:
+    """Put the pipeline on GPU, or offload, based on measured VRAM.
+
+    FLUX.2 Dev cannot keep the transformer, Mistral encoder, and VAE resident
+    together on a 48 GB L40S, even after FP8. Model CPU offload keeps one
+    component on the GPU at a time.
+    """
+    vram = _gpu_total_memory()
+    if quantized:
+        full_weights = 58 * _GIB
+        largest_component = 34 * _GIB
+    else:
+        full_weights = 120 * _GIB
+        largest_component = 68 * _GIB
+
+    if vram >= full_weights + _ACTIVATION_HEADROOM:
+        pipe.to("cuda")
+        placement = "cuda"
+    elif vram >= largest_component + _ACTIVATION_HEADROOM:
+        pipe.enable_model_cpu_offload()
+        placement = "model-cpu-offload"
+    else:
+        _enable_group_offload(pipe)
+        placement = "group-offload"
+
+    print(
+        f"flux2_dev placement={placement} "
+        f"gpu_vram={vram / _GIB:.1f}GiB quantization={'fp8' if quantized else 'none'}"
+    )
+    return placement
+
+
 class Flux2DevBackend(ModelBackend):
     id = "flux2_dev"
     display_name = "FLUX.2 Dev"
@@ -119,10 +192,9 @@ class Flux2DevBackend(ModelBackend):
                 f"gpu_cc={major}.{minor}"
             )
 
-        # Quantize on CPU, then move to CUDA, to avoid a GPU memory spike
-        # while BF16 and FP8 weights briefly coexist.
+        # Load / quantize on CPU first so BF16 and FP8 weights never coexist in VRAM.
         pipe = Flux2Pipeline.from_pretrained(str(path.resolve()), **load_kwargs)
-        pipe.to("cuda")
+        _place_flux2_pipeline(pipe, quantized=self.quantization == "fp8")
         pipe.set_progress_bar_config(disable=None)
         return pipe
 
