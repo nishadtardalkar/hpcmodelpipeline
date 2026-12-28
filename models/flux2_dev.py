@@ -226,7 +226,7 @@ def _move_module(module: Any, device: str | torch.device) -> None:
     ``Module.to()`` can update the wrapper device while leaving qdata on CUDA.
     ``swap_tensors`` replaces the live storage so CPU offload actually frees VRAM.
     """
-    if module is None or not _module_needs_move(module, device):
+    if module is None:
         return
     target = _target_device(device)
     for submodule in module.modules():
@@ -242,8 +242,32 @@ def _move_module(module: Any, device: str | torch.device) -> None:
             moved = _force_tensor_device(buf, target)
             if moved is not buf:
                 submodule._buffers[name] = moved
+        for name, value in list(vars(submodule).items()):
+            if torch.is_tensor(value) and not _tensor_on_device(value, target):
+                setattr(submodule, name, _force_tensor_device(value, target))
     gc.collect()
     _empty_cuda()
+
+
+def _module_cuda_gib(module: Any) -> float:
+    if module is None:
+        return 0.0
+    total = 0
+    seen: set[int] = set()
+    for tensor in list(module.parameters()) + list(module.buffers()):
+        tensors = [tensor]
+        flatten = getattr(tensor, "__tensor_flatten__", None)
+        if callable(flatten):
+            tensors = [getattr(tensor, name) for name in flatten()[0]]
+        for item in tensors:
+            if not torch.is_tensor(item) or item.device.type != "cuda":
+                continue
+            key = id(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            total += _tensor_nbytes(item)
+    return total / _GIB
 
 
 def _assert_cuda_below(limit: int, label: str) -> None:
@@ -525,6 +549,46 @@ class Flux2DevBackend(ModelBackend):
         )
         return prompt_embeds.to(device="cuda", dtype=torch.bfloat16)
 
+    def _encode_prompt_embeds_cuda(self, pipeline: Any, prompt: str) -> torch.Tensor:
+        """Encode on CUDA and drop Mistral hidden states before returning."""
+        prompt_embeds = pipeline._get_mistral_3_small_prompt_embeds(
+            text_encoder=pipeline.text_encoder,
+            tokenizer=pipeline.tokenizer,
+            prompt=[prompt],
+            device=torch.device("cuda"),
+            max_sequence_length=512,
+            system_message=pipeline.system_message,
+            hidden_states_layers=(10, 20, 30),
+        )
+        prompt_embeds = prompt_embeds.to(device="cuda", dtype=torch.bfloat16)
+        gc.collect()
+        _empty_cuda()
+        return prompt_embeds
+
+    def _park_text_encoder(self, pipeline: Any) -> int:
+        _move_module(pipeline.text_encoder, "cpu")
+        gc.collect()
+        _empty_cuda()
+        parked = _cuda_allocated()
+        encoder_cuda = _module_cuda_gib(pipeline.text_encoder)
+        print(
+            "flux2_dev text encoder parked "
+            f"cuda_allocated={parked / _GIB:.1f}GiB "
+            f"encoder_cuda={encoder_cuda:.1f}GiB"
+        )
+        if parked > _PARKED_VRAM_LIMIT:
+            _move_module(pipeline.text_encoder, "cpu")
+            gc.collect()
+            _empty_cuda()
+            parked = _cuda_allocated()
+            encoder_cuda = _module_cuda_gib(pipeline.text_encoder)
+            print(
+                "flux2_dev text encoder park retry "
+                f"cuda_allocated={parked / _GIB:.1f}GiB "
+                f"encoder_cuda={encoder_cuda:.1f}GiB"
+            )
+        return parked
+
     def _encode_prompt_with_swap(self, pipeline: Any, prompt: str) -> torch.Tensor:
         """Park the transformer, encode on GPU, then restore the transformer."""
         restore_transformer = bool(getattr(pipeline, "_hpc_transformer_resident", False))
@@ -540,16 +604,11 @@ class Flux2DevBackend(ModelBackend):
             f"cuda_allocated={_cuda_allocated() / _GIB:.1f}GiB"
         )
         prompt_embeds = None
+        parked = _cuda_allocated()
         try:
-            prompt_embeds, _ = pipeline.encode_prompt(
-                prompt=prompt,
-                device=torch.device("cuda"),
-            )
-            prompt_embeds = prompt_embeds.to(device="cuda", dtype=torch.bfloat16)
+            prompt_embeds = self._encode_prompt_embeds_cuda(pipeline, prompt)
         finally:
-            _move_module(pipeline.text_encoder, "cpu")
-            parked = _cuda_allocated()
-            print(f"flux2_dev text encoder parked cuda_allocated={parked / _GIB:.1f}GiB")
+            parked = self._park_text_encoder(pipeline)
             if restore_transformer and parked <= _PARKED_VRAM_LIMIT:
                 _restore_transformer_if_needed(pipeline)
             elif restore_transformer:
