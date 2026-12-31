@@ -25,6 +25,7 @@ class Trellis24BBackend(ModelBackend):
     hf_id = HF_ID
     category = "image_to_3d"
     image_mode = "required"
+    max_images = 1
     output_kind = "model3d"
     output_mime = "model/gltf-binary"
 

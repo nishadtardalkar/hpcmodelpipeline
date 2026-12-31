@@ -8,7 +8,7 @@ from models.ace_step import AceStepBackend
 from models.base import ModelBackend
 from models.flux2_dev import Flux2DevBackend
 from models.hunyuan3d_paint import Hunyuan3DPaintBackend
-from models.qwen_edit_2511 import QwenEdit2511Backend
+from models.qwen_image_21 import QwenImage21Backend
 from models.rd_flow_64 import RdFlow64Backend
 from models.stable_audio import StableAudioOpenBackend
 from models.trellis2_4b import Trellis24BBackend
@@ -19,13 +19,13 @@ BACKENDS: dict[str, ModelBackend] = {
     AceStepBackend.id: AceStepBackend(),
     Flux2DevBackend.id: Flux2DevBackend(),
     Hunyuan3DPaintBackend.id: Hunyuan3DPaintBackend(),
-    QwenEdit2511Backend.id: QwenEdit2511Backend(),
+    QwenImage21Backend.id: QwenImage21Backend(),
     RdFlow64Backend.id: RdFlow64Backend(),
     StableAudioOpenBackend.id: StableAudioOpenBackend(),
     Trellis24BBackend.id: Trellis24BBackend(),
 }
 
-DEFAULT_MODEL_ID = QwenEdit2511Backend.id
+DEFAULT_MODEL_ID = QwenImage21Backend.id
 
 
 def weights_dir(model_id: str, base: Path | None = None) -> Path:

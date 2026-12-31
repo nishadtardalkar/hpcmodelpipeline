@@ -1,7 +1,7 @@
 torch
 torchvision
-diffusers
-transformers>=4.57
+diffusers>=0.41
+transformers>=5.17
 accelerate
 safetensors
 peft

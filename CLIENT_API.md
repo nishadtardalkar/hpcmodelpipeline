@@ -117,11 +117,12 @@ List registered backends and UI/defaults hints.
 {
   "models": [
     {
-      "id": "qwen_edit_2511",
-      "display_name": "Qwen Image Edit 2511",
+      "id": "qwen_image_21",
+      "display_name": "Qwen Image 2.1",
       "category": "image_edit",
       "requires_images": true,
       "image_mode": "required",
+      "max_images": 10,
       "requires_mesh": false,
       "output_kind": "image",
       "output_mime": "image/png",
@@ -133,21 +134,22 @@ List registered backends and UI/defaults hints.
         "show_resolution": false,
         "show_mesh": false,
         "image_mode": "required",
+        "max_images": 10,
         "requires_mesh": false,
         "defaults": {
           "num_inference_steps": 40,
           "guidance_scale": 1.0,
-          "true_cfg_scale": 4.0
+          "true_cfg_scale": 1.0
         }
       },
-      "default_path": "models/qwen_edit_2511",
-      "hf_id": "Qwen/Qwen-Image-Edit-2511"
+      "default_path": "models/qwen_image_21",
+      "hf_id": "Qwen/Qwen-Image-2.1"
     }
   ]
 }
 ```
 
-**Client rule:** Prefer `ui.defaults` and `image_mode` / `requires_mesh` from this endpoint over hardcoding.
+**Client rule:** Prefer `ui.defaults`, `image_mode`, `max_images`, and `requires_mesh` from this endpoint over hardcoding.
 
 ---
 
@@ -250,8 +252,8 @@ Same envelope as above for variant index `0 .. variants-1`. Index `0` is identic
 { "data_b64": "<base64 of file bytes>", "mime": "image/png" }
 ```
 
-- `image_mode: "required"` → send 1–2 images (UI enforces this)
-- `image_mode: "optional"` → 0–2 images (e.g. FLUX img2img if present)
+- `image_mode: "required"` → send 1–`max_images` images (UI enforces this; Qwen Image 2.1 allows up to 10)
+- `image_mode: "optional"` → 0–`max_images` images (e.g. FLUX img2img if present)
 - `image_mode: "none"` → `[]` or omit
 
 ### `mesh` object (when `requires_mesh`)
@@ -332,7 +334,7 @@ Use `/api/models` at runtime; this table is for offline script authoring.
 
 | `model` id | Category | Images | Mesh | Output | Recommended defaults |
 |------------|----------|--------|------|--------|----------------------|
-| `qwen_edit_2511` | image_edit | required | no | PNG | steps=40, guidance=1, true_cfg=4 |
+| `qwen_image_21` | image_edit | required (1–10) | no | PNG | steps=40, guidance=1, true_cfg=1 |
 | `flux2_dev` | text_to_image | optional | no | PNG | steps=28, guidance=4; FP8 is a worker `--quantization fp8` load option, jobs still use this id |
 | `rd_flow_64` | text_to_image | none | no | PNG | steps=16, guidance=4; native 64×64 RGBA; 512-token prompt cap; long 120–200 word captions work best |
 | `trellis2_4b` | image_to_3d | required | no | GLB | `resolution` ∈ {512,1024,1536}, default 1024 |
@@ -348,13 +350,13 @@ Use `/api/models` at runtime; this table is for offline script authoring.
 
 ```json
 {
-  "model": "qwen_edit_2511",
+  "model": "qwen_image_21",
   "prompt": "make the sky sunset orange",
   "negative_prompt": "",
   "seed": 42,
   "num_inference_steps": 40,
   "guidance_scale": 1.0,
-  "true_cfg_scale": 4.0,
+  "true_cfg_scale": 1.0,
   "num_images_per_prompt": 1,
   "images": [
     { "data_b64": "<...>", "mime": "image/jpeg" }
@@ -490,14 +492,14 @@ with open("input.png", "rb") as f:
     img_b64 = base64.b64encode(f.read()).decode("ascii")
 
 payload = {
-    "model": "qwen_edit_2511",
+    "model": "qwen_image_21",
     "prompt": "remove the background",
     "negative_prompt": "",
     "seed": 0,
     "variants": 1,
     "num_inference_steps": 40,
     "guidance_scale": 1.0,
-    "true_cfg_scale": 4.0,
+    "true_cfg_scale": 1.0,
     "num_images_per_prompt": 1,
     "images": [{"data_b64": img_b64, "mime": "image/png"}],
 }

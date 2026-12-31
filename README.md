@@ -8,7 +8,7 @@ Encrypted GPU inference: browser encrypts jobs; login node stores ciphertext; GP
 models/
   base.py              # ModelBackend interface
   registry.py          # register backends, list_models()
-  qwen_edit_2511.py    # official Qwen Image Edit 2511
+  qwen_image_21.py     # official Qwen-Image-2.1
   flux2_dev.py         # FLUX.2 Dev
   trellis2_4b.py       # TRELLIS.2 4B image-to-3D
   hunyuan3d_paint.py   # Hunyuan3D Paint PBR
@@ -34,7 +34,7 @@ templates/index.html   # model picker + encrypt in browser
 
 | ID | Name | Images | Default path |
 |----|------|--------|--------------|
-| `qwen_edit_2511` | Qwen Image Edit 2511 | Required (1–2) | `./models/qwen_edit_2511` |
+| `qwen_image_21` | Qwen Image 2.1 | Required (1–10) | `./models/qwen_image_21` |
 | `flux2_dev` | FLUX.2 Dev | Optional (0–2) | `./models/flux2_dev` |
 | `rd_flow_64` | RD Flow 64 | None | `./models/rd_flow_64` |
 | `trellis2_4b` | TRELLIS.2 4B | Required (1) | `./models/trellis2_4b` |
@@ -44,7 +44,7 @@ templates/index.html   # model picker + encrypt in browser
 
 Weights:
 
-- [Qwen/Qwen-Image-Edit-2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511)
+- [Qwen/Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1)
 - [black-forest-labs/FLUX.2-dev](https://huggingface.co/black-forest-labs/FLUX.2-dev)
 - [microsoft/TRELLIS.2-4B](https://huggingface.co/microsoft/TRELLIS.2-4B)
 - [tencent/Hunyuan3D-2.1](https://huggingface.co/tencent/Hunyuan3D-2.1) (`hunyuan3d-paintpbr-v2-1`)
@@ -56,7 +56,7 @@ Official models download the full HF snapshot into `./models/<model_id>`.
 
 RD Flow 64 draws native 64×64 RGBA pixel art with its own palette. It is trained on long captions (about 120–200 words) and caps prompts at 512 tokens. Defaults are **16 steps** and **guidance = 4**. Optional payload fields: `transparent` (default `true`) and `palette` (hex colours). The drawing-model weights are **non-commercial**; generated images may be used commercially, and must not be used to train other models.
 
-Qwen Image Edit 2511 defaults to **40 steps** and **true CFG = 4**. FLUX.2 Dev defaults to **28 steps** and **guidance = 4**.
+Qwen Image 2.1 defaults to **40 steps** and **true CFG = 1** (Qwen samples this model without guidance). Pass a negative prompt with **true CFG > 1** to turn classifier-free guidance on. Refer to inputs in the prompt as `<image1>`, `<image2>`, and so on. L40S / 48 GB-class cards run the pipeline with model CPU offload and cap output at **1024** on the long side derived by Diffusers. Weights are under the **Qwen Research License** (non-commercial). FLUX.2 Dev defaults to **28 steps** and **guidance = 4**.
 
 FLUX.2 Dev can load in BF16 (default) or FP8. FP8 is a **worker load option**, not a job payload field: start the FLUX worker with `--quantization fp8` or `--fp8`. Jobs still use model id `flux2_dev`. FP8 quantizes the transformer and Mistral text encoder with TorchAO; the VAE stays BF16. L40S / H100 (`compute capability >= 8.9`) use dynamic FP8 activations and weights. Older GPUs such as A100 use FP8 weight-only. Install `torchao` from `requirements-gpu.txt`.
 
@@ -86,11 +86,11 @@ Open `http://localhost:8080`, paste session key, choose a model, submit a job.
 
 ### 2) Download weights (internet node, no CUDA)
 
-**Qwen Image Edit 2511:**
+**Qwen Image 2.1:**
 
 ```bash
-python inference.py --download-only --model qwen_edit_2511
-# saves to ./models/qwen_edit_2511
+python inference.py --download-only --model qwen_image_21
+# saves to ./models/qwen_image_21
 ```
 
 **FLUX.2 Dev:**
@@ -110,7 +110,7 @@ python inference.py --download-only --model rd_flow_64
 Custom base directory:
 
 ```bash
-python inference.py --download-only --model qwen_edit_2511 \
+python inference.py --download-only --model qwen_image_21 \
   --models-base /path/to/weights
 ```
 
@@ -120,7 +120,7 @@ Start one worker per model (same session key, matching `--model` in UI). From th
 
 ```bash
 bash gpu_worker.sh rd_flow_64 "<key>"
-bash gpu_worker.sh qwen_edit_2511 "<key>"
+bash gpu_worker.sh qwen_image_21 "<key>"
 bash gpu_worker.sh flux2_dev "<key>"
 ```
 
@@ -146,7 +146,7 @@ python inference.py --model flux2_dev --quantization fp8 --session-key "<key>" -
 Logs go to `logs/gpu_worker.<model>.<jobid>.out`. Interactive fallback:
 
 ```bash
-python inference.py --model qwen_edit_2511 --session-key "<key>" --pipeline-root ./jobs/
+python inference.py --model qwen_image_21 --session-key "<key>" --pipeline-root ./jobs/
 ```
 
 ## Adding a model

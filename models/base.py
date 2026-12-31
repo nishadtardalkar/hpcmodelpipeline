@@ -12,14 +12,14 @@ from PIL import Image
 # UI field presets per category (browser reads via public_spec).
 CATEGORY_UI: dict[str, dict[str, Any]] = {
     "image_edit": {
-        "hint": "Upload 1–2 images and describe how to edit them.",
+        "hint": "Upload 1–10 images and describe how to edit them.",
         "show_negative_prompt": True,
         "show_true_cfg": True,
         "show_audio_duration": False,
         "show_resolution": False,
         "show_mesh": False,
         "defaults": {
-            "num_inference_steps": 4,
+            "num_inference_steps": 40,
             "guidance_scale": 1.0,
             "true_cfg_scale": 1.0,
         },
@@ -90,6 +90,7 @@ class ModelBackend(ABC):
     hf_id: str
     category: str
     image_mode: str = "none"  # "required", "optional", or "none"
+    max_images: int = 2
     requires_mesh: bool = False
     output_kind: str = "image"  # "image", "text", "audio", "model3d"
     output_mime: str = "image/png"
@@ -97,6 +98,12 @@ class ModelBackend(ABC):
     @property
     def requires_images(self) -> bool:
         return self.image_mode == "required"
+
+    @property
+    def image_limit(self) -> int:
+        if self.image_mode == "none":
+            return 0
+        return int(self.max_images)
 
     @abstractmethod
     def download(self, dest: Path) -> None:
@@ -122,6 +129,7 @@ class ModelBackend(ABC):
     def ui_config(self) -> dict[str, Any]:
         base = copy.deepcopy(CATEGORY_UI.get(self.category, CATEGORY_UI["text_to_image"]))
         base["image_mode"] = self.image_mode
+        base["max_images"] = self.image_limit
         base["requires_mesh"] = self.requires_mesh
         return base
 
@@ -134,6 +142,7 @@ class ModelBackend(ABC):
             "category": self.category,
             "requires_images": self.requires_images,
             "image_mode": self.image_mode,
+            "max_images": self.image_limit,
             "requires_mesh": self.requires_mesh,
             "output_kind": self.output_kind,
             "output_mime": self.output_mime,
